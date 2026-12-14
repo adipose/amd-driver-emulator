@@ -91,6 +91,11 @@ mpc-hc 2.8.6 with EVR-CP, play 12 s, pause, close, with `W7RT_GUARD=1` (driver s
 `C:\dev\mpc-hc-issue4257\w7rt-run\Run-W7Shim.ps1`): exit code 0, three devices (EVR-CP's and two from the EVR
 mixer), 283 draws, 287 blits, 870 async unlocks, 1605 runtime heap blocks, all freed, none touched after free.
 
+MPC Video Renderer on D3D9, the renderer in the NVIDIA crash report: its `UseD3D11` lives in HKCU, which other
+processes share, so the proxy answers that read inside the process instead (`W7RT_REG_DWORD=UseD3D11=0`; it
+patches MPCVR's `RegQueryValueExW` import from a DLL load notification). Same lifecycle, guard on: exit code 0,
+580 draws, 972 runtime heap blocks, all freed, none touched after free.
+
 Two more things the fake kernel had to get right for this:
 
 - Display modes need `Flags.ValidatedAgainstMonitorCaps`. Win7's `BuildModeTableLH` counts only validated modes,

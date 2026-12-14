@@ -8,13 +8,18 @@
 //   W7RT_LOG    log file (shared with the fake kernel, the null driver and the guard)
 //   W7RT_GUARD  1 to put every runtime heap block on guarded pages (guardheap.h)
 //   W7RT_STACKS seconds after the first Direct3DCreate9 call to log every thread's stack, e.g. "10,20"
+//   W7RT_REG_DWORD, W7RT_REG_MODULE  registry values to answer for one module, see InstallRegOverrides
 //
-// Nothing happens in DllMain: the runtime is loaded and hooked on the first Direct3DCreate9 call, outside the
-// loader lock.
+// The runtime is loaded and hooked on the first Direct3DCreate9 call, outside the loader lock. DllMain only
+// registers for DLL load notifications, for the registry overrides.
 
+#include <windows.h>
+#include <winternl.h>
 #include <d3d9.h>
 #include <cwchar>
 #include <mutex>
+
+#pragma comment(lib, "advapi32.lib")
 
 #include "guardheap.h"
 #include "kmtfake.h"
@@ -150,11 +155,114 @@ extern "C" HRESULT WINAPI Direct3DCreate9Ex(UINT sdk, IDirect3D9Ex** out)
     return hr;
 }
 
+// Registry overrides, for settings an application keeps in HKCU that other processes on the machine share, so a
+// run can choose them without writing there. W7RT_REG_DWORD="UseD3D11=0;Other=1" answers those value reads, by
+// name, made by any module whose file name starts with W7RT_REG_MODULE (default "MpcVideoRenderer", so MPC Video
+// Renderer runs on D3D9 and therefore on this runtime). Every other value is read from the registry as usual.
+// If the module's key does not exist at all, it is given a read-only handle to HKCU\Software instead, where its
+// other values are simply not found and it uses its defaults.
+struct RegOverride { wchar_t name[64]; DWORD value; };
+static RegOverride g_regOverrides[16];
+static int g_regOverrideCount;
+static wchar_t g_regModule[64] = L"MpcVideoRenderer";
+
+static LSTATUS APIENTRY HookRegQueryValueExW(HKEY k, LPCWSTR name, LPDWORD reserved, LPDWORD type, LPBYTE data,
+                                             LPDWORD cb)
+{
+    for (int i = 0; name && i < g_regOverrideCount; i++) {
+        if (_wcsicmp(name, g_regOverrides[i].name)) continue;
+        if (type) *type = REG_DWORD;
+        if (data) {
+            if (!cb || *cb < sizeof(DWORD)) { if (cb) *cb = sizeof(DWORD); return ERROR_MORE_DATA; }
+            memcpy(data, &g_regOverrides[i].value, sizeof(DWORD));
+        }
+        if (cb) *cb = sizeof(DWORD);
+        W7Log("w7shim: registry read of %ls answered with %lu", name, g_regOverrides[i].value);
+        return ERROR_SUCCESS;
+    }
+    return RegQueryValueExW(k, name, reserved, type, data, cb);
+}
+
+static LSTATUS APIENTRY HookRegOpenKeyExW(HKEY root, LPCWSTR sub, DWORD opt, REGSAM sam, PHKEY out)
+{
+    LSTATUS r = RegOpenKeyExW(root, sub, opt, sam, out);
+    if (r == ERROR_FILE_NOT_FOUND && root == HKEY_CURRENT_USER && sub && wcsstr(sub, L"MPC Video Renderer")) {
+        W7Log("w7shim: %ls does not exist; giving the renderer HKCU\\Software so its overrides still apply", sub);
+        r = RegOpenKeyExW(HKEY_CURRENT_USER, L"Software", 0, KEY_READ, out);
+    }
+    return r;
+}
+
+// Points one import of a loaded module at a replacement, by imported DLL and function name.
+static bool PatchImport(HMODULE mod, const char* dll, const char* fn, void* to)
+{
+    auto base = (BYTE*)mod;
+    auto nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+    auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress) return false;
+    for (auto d = (IMAGE_IMPORT_DESCRIPTOR*)(base + dir.VirtualAddress); d->Name; d++) {
+        if (_stricmp((char*)(base + d->Name), dll) || !d->OriginalFirstThunk) continue;
+        auto names = (IMAGE_THUNK_DATA*)(base + d->OriginalFirstThunk);
+        auto slots = (IMAGE_THUNK_DATA*)(base + d->FirstThunk);
+        for (; names->u1.AddressOfData; names++, slots++) {
+            if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
+            if (strcmp(((IMAGE_IMPORT_BY_NAME*)(base + names->u1.AddressOfData))->Name, fn)) continue;
+            DWORD old;
+            VirtualProtect(&slots->u1.Function, sizeof(void*), PAGE_READWRITE, &old);
+            slots->u1.Function = (ULONG_PTR)to;
+            VirtualProtect(&slots->u1.Function, sizeof(void*), old, &old);
+            return true;
+        }
+    }
+    return false;
+}
+
+// LdrRegisterDllNotification, from ntdll, which has no header for it.
+struct LdrDllLoadedData { ULONG Flags; const UNICODE_STRING* FullDllName; const UNICODE_STRING* BaseDllName;
+                          PVOID DllBase; ULONG SizeOfImage; };
+using LdrNotifyFn = VOID(CALLBACK*)(ULONG reason, const LdrDllLoadedData* data, PVOID ctx);
+using LdrRegisterFn = LONG(NTAPI*)(ULONG flags, LdrNotifyFn fn, PVOID ctx, PVOID* cookie);
+
+static VOID CALLBACK OnDllNotification(ULONG reason, const LdrDllLoadedData* d, PVOID)
+{
+    if (reason != 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */ || !d->BaseDllName) return;
+    size_t n = wcslen(g_regModule);
+    if (d->BaseDllName->Length / sizeof(wchar_t) < n || _wcsnicmp(d->BaseDllName->Buffer, g_regModule, n)) return;
+    auto mod = (HMODULE)d->DllBase;
+    bool q = PatchImport(mod, "ADVAPI32.dll", "RegQueryValueExW", (void*)HookRegQueryValueExW);
+    bool o = PatchImport(mod, "ADVAPI32.dll", "RegOpenKeyExW", (void*)HookRegOpenKeyExW);
+    W7Log("w7shim: registry overrides on %.*ls: RegQueryValueExW %s, RegOpenKeyExW %s",
+          (int)(d->BaseDllName->Length / sizeof(wchar_t)), d->BaseDllName->Buffer, q ? "hooked" : "NOT FOUND",
+          o ? "hooked" : "NOT FOUND");
+}
+
+// Runs in DllMain: only reads the environment and registers the notification, which is allowed under the loader
+// lock. The patching itself happens in the notification, before the module's own DllMain runs.
+static void InstallRegOverrides()
+{
+    wchar_t spec[512];
+    if (!GetEnvironmentVariableW(L"W7RT_REG_DWORD", spec, 512)) return;
+    GetEnvironmentVariableW(L"W7RT_REG_MODULE", g_regModule, 64);
+    wchar_t* ctx = nullptr;
+    for (wchar_t* item = wcstok_s(spec, L";", &ctx); item && g_regOverrideCount < 16; item = wcstok_s(nullptr, L";", &ctx)) {
+        wchar_t* eq = wcschr(item, L'=');
+        if (!eq) continue;
+        *eq = 0;
+        RegOverride& o = g_regOverrides[g_regOverrideCount++];
+        wcsncpy_s(o.name, item, _TRUNCATE);
+        o.value = wcstoul(eq + 1, nullptr, 0);
+    }
+    auto reg = (LdrRegisterFn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrRegisterDllNotification");
+    PVOID cookie;
+    if (reg) reg(0, OnDllNotification, nullptr, &cookie);
+}
+
 BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID)
 {
     if (reason == DLL_PROCESS_ATTACH) {
         g_self = h;
         DisableThreadLibraryCalls(h);
+        InstallRegOverrides();
     } else if (reason == DLL_PROCESS_DETACH) {
         GuardHeapReport();
         W7Log("w7shim: process detach");
