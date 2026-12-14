@@ -2,9 +2,12 @@
 // (kmtfake.cpp) and the null user-mode driver (nullumd.dll). Runs a device lifecycle shaped like a video renderer's:
 // create, textures and a render target, bind, draw, present, release while bound, reset, destroy.
 //
-//   w7host [--ex] [--evrcp] [--adapter N] [--rounds N] [--dump-caps] [--bp RVA[,RVA...] [--trace]] [runtime.dll] [nullumd.dll]
+//   w7host [--ex] [--evrcp] [--guard] [--adapter N] [--rounds N] [--dump-caps]
+//          [--bpmod DLL] [--bp RVA[,RVA...] [--trace] [--watch OFF]] [runtime.dll] [umd.dll]
 //
-// --dump-caps and the RVAs in it are for d3d9.dll 6.1.7601.17514 only. See README.md for --bp and --trace.
+// umd.dll may be a real vendor driver such as NVIDIA's nvd3dumx.dll (README.md, "A real vendor driver").
+// --dump-caps and the RVAs in it are for d3d9.dll 6.1.7601.17514 only. See README.md for --bp, --trace, --bpmod
+// and --watch.
 //
 // Set W7RT_LOG to a file path to collect the runtime, kernel and driver log in one place.
 
@@ -21,14 +24,17 @@
 #include "w7log.h"
 #include "w7veh.h"
 
-// --bp RVA[,RVA...] : up to four hardware execute breakpoints in the runtime. Each hit logs the registers and the
-// first qwords at [rsp], then execution resumes. Armed by raising kArmBp, whose handler loads the debug registers.
+// --bp RVA[,RVA...] : up to four hardware execute breakpoints in the runtime, or in --bpmod's DLL. Each hit logs the
+// registers, the vtables at rcx and rdi, the return addresses on the stack and the first qwords at [rsp], then
+// execution resumes. Armed by raising kArmBp, whose handler loads the debug registers.
 static const DWORD kArmBp = 0xE0007B01;
 static BYTE* g_rtBase;
 static ULONG_PTR g_bp[4];
 static int g_nbp;
 static int g_bpHits;
 static bool g_trace;
+static ULONG_PTR g_watchOff; // --watch OFF, see BpVeh
+static bool g_evrcpPresent;  // --evrcp: show the window and present with PresentEx, see Round
 
 static void ArmBp(CONTEXT* c)
 {
@@ -58,11 +64,47 @@ static LONG CALLBACK BpVeh(EXCEPTION_POINTERS* ep)
     static DWORD64 entryRsp;
     static int steps;
     bool drHit = (c->Dr6 & 0xf) != 0;
+    DWORD64 dr6 = c->Dr6;
     c->Dr6 = 0; // the B0-B3 bits are sticky
+    // --watch OFF: the first hit of the first breakpoint arms slot 3 as a 4-byte write watch on rdi+OFF (the object
+    // that code is working on), which then logs every instruction that writes there. A data watch traps after the
+    // write, so the logged address is the instruction after the store.
+    // The debug registers in a VEH context are not dependable to read (Dr6 often 0), so hits are told apart by
+    // address and the watched address is kept here: a stop that is not at a breakpoint is the watch.
+    static DWORD64 watchAddr;
+    bool atBp = false;
+    for (int i = 0; i < g_nbp; i++) atBp |= rva == g_bp[i];
+    (void)dr6;
+    if (watchAddr && !atBp && !g_trace) {
+        // [rsp] is the caller when the writer is a leaf such as memcpy; rdx is memcpy's source.
+        W7Log("WATCH write by %llx (rip rva), value now %08x, [rsp] rva %llx, rdx %llx", (unsigned long long)rva,
+              *(DWORD*)watchAddr, (unsigned long long)(*(BYTE**)c->Rsp - g_rtBase), c->Rdx);
+        c->EFlags |= 0x10000;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (g_watchOff && rva == g_bp[0] && !watchAddr && g_nbp < 4) {
+        watchAddr = c->Rdi + g_watchOff;
+        ArmBp(c);
+        c->Dr3 = watchAddr;
+        c->Dr7 |= (1ull << 6) | (1ull << 28) | (3ull << 30); // L3, RW3 = write, LEN3 = 4 bytes
+        c->ContextFlags |= CONTEXT_DEBUG_REGISTERS;
+        W7Log("WATCH armed on %llx (rdi+%llx), value %08x", watchAddr, (unsigned long long)g_watchOff,
+              *(DWORD*)watchAddr);
+    }
     if (g_trace && !drHit && steps > 0) {
         // Outside the runtime (a call into ntdll, the CRT, the fake kernel) steps are taken but not logged; the
         // return into the runtime shows as one jump.
-        bool inRt = rva < 0x400000;
+        auto* nt = (IMAGE_NT_HEADERS*)(g_rtBase + ((IMAGE_DOS_HEADER*)g_rtBase)->e_lfanew);
+        bool inRt = rva < nt->OptionalHeader.SizeOfImage; // the breakpoint module: the runtime, or --bpmod's
+        // Where an error status first appears in eax, inside the module or out: the instruction before this step
+        // produced it. Logged for E_FAIL, D3DERR_* (0x8876xxxx) and NTSTATUS errors (0xC000xxxx, graphics 0xC01Exxxx).
+        static DWORD lastEax;
+        DWORD eax = (DWORD)c->Rax;
+        if (eax != lastEax && (eax == 0x80004005 || (eax >> 16) == 0x8876 || (eax >> 16) == 0xC000 ||
+                               (eax >> 16) == 0xC01E))
+            W7Log("   eax %08lx appears after %llx (now at %llx%s)", eax, (unsigned long long)prev,
+                  (unsigned long long)rva, inRt ? "" : ", outside the module");
+        lastEax = eax;
         if (inRt) {
             if (rva < prev || rva > prev + 15)
                 W7Log("   step %llx -> %llx", (unsigned long long)prev, (unsigned long long)rva);
@@ -88,6 +130,30 @@ static LONG CALLBACK BpVeh(EXCEPTION_POINTERS* ep)
               c->Rax, c->Rbx, c->Rcx, c->Rdx, c->Rsi, c->Rdi, c->Rbp);
         W7Log("   r8=%llx r9=%llx r10=%llx r11=%llx r12=%llx r13=%llx r14=%llx r15=%llx rsp=%llx", c->R8, c->R9,
               c->R10, c->R11, c->R12, c->R13, c->R14, c->R15, c->Rsp);
+        // The first qword at rcx and rdi, as an rva when it points into the breakpoint module: for a C++ object that is
+        // its vtable, which names the class whose constructor stores it.
+        ULONG_PTR q[2] = {};
+        SIZE_T got;
+        ReadProcessMemory(GetCurrentProcess(), (void*)c->Rcx, &q[0], 8, &got);
+        ReadProcessMemory(GetCurrentProcess(), (void*)c->Rdi, &q[1], 8, &got);
+        W7Log("   [rcx] %llx (rva %llx)  [rdi] %llx (rva %llx)  [rsp] rva %llx", (unsigned long long)q[0],
+              (unsigned long long)(q[0] - (ULONG_PTR)g_rtBase), (unsigned long long)q[1],
+              (unsigned long long)(q[1] - (ULONG_PTR)g_rtBase),
+              (unsigned long long)(*(ULONG_PTR*)c->Rsp - (ULONG_PTR)g_rtBase));
+        {
+            // Return addresses into the breakpoint module among the first 0x200 bytes of stack: the callers, when
+            // the breakpoint is in a leaf or behind a thin wrapper.
+            auto* nt = (IMAGE_NT_HEADERS*)(g_rtBase + ((IMAGE_DOS_HEADER*)g_rtBase)->e_lfanew);
+            ULONG_PTR lo = (ULONG_PTR)g_rtBase, hi = lo + nt->OptionalHeader.SizeOfImage;
+            char line[512];
+            int len = 0, n = 0;
+            for (ULONG_PTR* q2 = (ULONG_PTR*)c->Rsp; q2 < (ULONG_PTR*)(c->Rsp + 0x200) && n < 12; q2++)
+                if (*q2 > lo && *q2 < hi) {
+                    len += sprintf_s(line + len, sizeof line - len, " %llx", (unsigned long long)(*q2 - lo));
+                    n++;
+                }
+            W7Log("   stack rvas:%s", n ? line : " none");
+        }
         DWORD* s = (DWORD*)c->Rsp;
         for (int off = 0x50; off < 0x120; off += 0x20)
             W7Log("   [rsp+%03x] %08x %08x %08x %08x %08x %08x %08x %08x", off, s[off / 4], s[off / 4 + 1],
@@ -131,7 +197,14 @@ static void Round(IDirect3DDevice9* dev, int r)
     CHECK("SetFVF", dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1));
     CHECK("DrawPrimitiveUP", dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(V)));
     CHECK("EndScene", dev->EndScene());
-    CHECK("Present", dev->Present(nullptr, nullptr, nullptr, nullptr));
+    IDirect3DDevice9Ex* dx = nullptr;
+    if (g_evrcpPresent && SUCCEEDED(dev->QueryInterface(__uuidof(IDirect3DDevice9Ex), (void**)&dx)) && dx) {
+        // As EVR-CP presents: PresentEx on a shown window (a hidden one returns before the driver is reached).
+        CHECK("PresentEx", dx->PresentEx(nullptr, nullptr, nullptr, nullptr, 0));
+        dx->Release();
+    } else {
+        CHECK("Present", dev->Present(nullptr, nullptr, nullptr, nullptr));
+    }
     // Release while still bound to stage 0: the runtime keeps its own reference, so the texture lives on until it
     // is unbound. This is the shape the old MPCVR had.
     if (video) video->Release();
@@ -144,6 +217,7 @@ static void Round(IDirect3DDevice9* dev, int r)
 int wmain(int argc, wchar_t** argv)
 {
     bool ex = false, dumpCaps = false, guard = false, evrcp = false;
+    const wchar_t* bpmod = nullptr; // --bpmod DLL: the --bp RVAs are in this module (loaded here first), not the runtime
     UINT adapter = 0;
     int rounds = 3;
     const wchar_t* runtime = L"drivers\\d3d9w7.dll";
@@ -154,6 +228,8 @@ int wmain(int argc, wchar_t** argv)
         else if (!wcscmp(argv[i], L"--dump-caps")) dumpCaps = true;
         else if (!wcscmp(argv[i], L"--trace")) g_trace = true;
         else if (!wcscmp(argv[i], L"--guard")) guard = true;
+        else if (!wcscmp(argv[i], L"--bpmod") && i + 1 < argc) bpmod = argv[++i];
+        else if (!wcscmp(argv[i], L"--watch") && i + 1 < argc) g_watchOff = wcstoull(argv[++i], nullptr, 16);
         else if (!wcscmp(argv[i], L"--evrcp")) evrcp = ex = true;
         else if (!wcscmp(argv[i], L"--adapter") && i + 1 < argc) adapter = _wtoi(argv[++i]);
         else if (!wcscmp(argv[i], L"--rounds") && i + 1 < argc) rounds = _wtoi(argv[++i]);
@@ -172,8 +248,18 @@ int wmain(int argc, wchar_t** argv)
     if (!m) { W7Log("load %ls failed: %lu", rt.c_str(), GetLastError()); return 1; }
     W7Log("runtime %ls at %p", rt.c_str(), (void*)m);
     KmtInstall(m, um.c_str());
-    if (guard) GuardHeapInstall(m);
+    if (guard) {
+        GuardHeapInstall(m);
+        SetEnvironmentVariableW(L"W7RT_GUARD", L"1"); // the fake kernel guards the user-mode driver too, when mapped
+    }
     g_rtBase = (BYTE*)m;
+    if (bpmod) {
+        // Loaded now so its base is known when the breakpoints are armed; the runtime's own LoadLibrary of the same
+        // path later returns this module.
+        HMODULE b = LoadLibraryExW(Full(bpmod).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        W7Log("breakpoint module %ls at %p", bpmod, (void*)b);
+        if (b) g_rtBase = (BYTE*)b;
+    }
     if (g_nbp) {
         AddVectoredExceptionHandler(1, BpVeh);
         RaiseException(kArmBp, 0, 0, nullptr);
@@ -249,11 +335,18 @@ int wmain(int argc, wchar_t** argv)
         pp.BackBufferCount = 1;
         pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
         flags |= D3DCREATE_ENABLE_PRESENTSTATS;
+        ShowWindow(w, SW_SHOWNOACTIVATE);
+        UpdateWindow(w);
+        g_evrcpPresent = true;
     }
     if (ex) {
         IDirect3DDevice9Ex* dx = nullptr;
         CHECK("CreateDeviceEx", d3dex->CreateDeviceEx(adapter, D3DDEVTYPE_HAL, w, flags, &pp, nullptr, &dx));
         dev = dx;
+        if (dx) // for --bp: where the runtime's Present (slot 17) and PresentEx (slot 121) are
+            W7Log("  device Present at runtime rva %llx, PresentEx at %llx",
+                  (unsigned long long)((BYTE*)(*(void***)dx)[17] - (BYTE*)m),
+                  (unsigned long long)((BYTE*)(*(void***)dx)[121] - (BYTE*)m));
     } else {
         CHECK("CreateDevice", d3d->CreateDevice(adapter, D3DDEVTYPE_HAL, w, flags, &pp, &dev));
     }

@@ -6,7 +6,8 @@
 //
 // Environment, all optional:
 //   W7RT_LOG    log file (shared with the fake kernel, the null driver and the guard)
-//   W7RT_GUARD  1 to put every runtime heap block on guarded pages (guardheap.h)
+//   W7RT_GUARD  1 to put every runtime heap block on guarded pages (guardheap.h), and the user-mode driver's
+//   W7RT_UMD    full path of a vendor user-mode driver to use instead of nullumd.dll
 //   W7RT_STACKS seconds after the first Direct3DCreate9 call to log every thread's stack, e.g. "10,20"
 //   W7RT_GUARD_MODULES  more modules for the guarded heap, e.g. "exe;MpcVideoRenderer", see InGuardList
 //   W7RT_REG_DWORD, W7RT_REG_MODULE  registry values to answer for one module, see HookRegQueryValueExW
@@ -63,7 +64,9 @@ static void Init()
         W7StartStackTimer();
         wchar_t rt[MAX_PATH], umd[MAX_PATH], exe[MAX_PATH];
         Beside(rt, L"d3d9w7.dll");
-        Beside(umd, L"nullumd.dll");
+        // W7RT_UMD names a real vendor driver to run instead of the null one, such as NVIDIA's nvd3dumx.dll, which
+        // then also needs W7RT_UMDPRIV and W7RT_ESC_* (kmtfake.cpp) to describe the adapter it expects.
+        if (!GetEnvironmentVariableW(L"W7RT_UMD", umd, MAX_PATH)) Beside(umd, L"nullumd.dll");
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
         W7Log("w7shim: in %ls (pid %lu)", exe, GetCurrentProcessId());
         g_rt = LoadLibraryExW(rt, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
@@ -93,6 +96,7 @@ using CreateDeviceExFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3D9Ex*, UINT, D3DDEV
                                                      IDirect3DDevice9Ex**);
 static CreateDeviceFn g_realCreateDevice;
 static CreateDeviceExFn g_realCreateDeviceEx;
+static void WrapDevice(IDirect3DDevice9* dev, bool ex);
 
 static HRESULT STDMETHODCALLTYPE WrapCreateDevice(IDirect3D9* d, UINT a, D3DDEVTYPE t, HWND focus, DWORD flags,
                                                   D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out)
@@ -102,6 +106,7 @@ static HRESULT STDMETHODCALLTYPE WrapCreateDevice(IDirect3D9* d, UINT a, D3DDEVT
     LogPP(pp);
     HRESULT hr = g_realCreateDevice(d, a, t, focus, flags, pp, out);
     W7Log("w7shim: CreateDevice hr=%08lx -> %p", (unsigned long)hr, out ? (void*)*out : nullptr);
+    if (SUCCEEDED(hr) && out && *out) WrapDevice(*out, false);
     return hr;
 }
 
@@ -115,6 +120,7 @@ static HRESULT STDMETHODCALLTYPE WrapCreateDeviceEx(IDirect3D9Ex* d, UINT a, D3D
     if (mode) W7Log("w7shim:   mode %ux%u %uHz fmt %d", mode->Width, mode->Height, mode->RefreshRate, (int)mode->Format);
     HRESULT hr = g_realCreateDeviceEx(d, a, t, focus, flags, pp, mode, out);
     W7Log("w7shim: CreateDeviceEx hr=%08lx -> %p", (unsigned long)hr, out ? (void*)*out : nullptr);
+    if (SUCCEEDED(hr) && out && *out) WrapDevice(*out, true);
     return hr;
 }
 
@@ -126,6 +132,59 @@ static void PatchSlot(void** slot, void* to, void** real)
     if (!*real) *real = *slot;
     *slot = to;
     VirtualProtect(slot, sizeof(void*), old, &old);
+}
+
+// The application's presents, by the three ways in: the device's Present and PresentEx, and a swap chain's Present
+// (EVR-CP presents through its swap chain). Counted and their results logged, the first and every 100th call and
+// the first ten failures, which is how a present that never reaches the driver shows up.
+using DevPresentFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*);
+using DevPresentExFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9Ex*, const RECT*, const RECT*, HWND,
+                                                   const RGNDATA*, DWORD);
+using ScPresentFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3DSwapChain9*, const RECT*, const RECT*, HWND, const RGNDATA*,
+                                                DWORD);
+static DevPresentFn g_realDevPresent;
+static DevPresentExFn g_realDevPresentEx;
+static ScPresentFn g_realScPresent;
+static volatile LONG g_appPresents, g_appPresentFailures;
+
+static HRESULT CountPresent(const char* how, HRESULT hr)
+{
+    LONG n = InterlockedIncrement(&g_appPresents);
+    if (hr != S_OK && InterlockedIncrement(&g_appPresentFailures) <= 10)
+        W7Log("w7shim: %s #%ld -> %08lx", how, n, (unsigned long)hr);
+    else if (n == 1 || n % 100 == 0)
+        W7Log("w7shim: %s #%ld -> %08lx (%ld not S_OK so far)", how, n, (unsigned long)hr, g_appPresentFailures);
+    return hr;
+}
+static HRESULT STDMETHODCALLTYPE WrapDevPresent(IDirect3DDevice9* d, const RECT* s, const RECT* t, HWND w,
+                                                const RGNDATA* r)
+{
+    return CountPresent("device Present", g_realDevPresent(d, s, t, w, r));
+}
+static HRESULT STDMETHODCALLTYPE WrapDevPresentEx(IDirect3DDevice9Ex* d, const RECT* s, const RECT* t, HWND w,
+                                                  const RGNDATA* r, DWORD f)
+{
+    return CountPresent("device PresentEx", g_realDevPresentEx(d, s, t, w, r, f));
+}
+static HRESULT STDMETHODCALLTYPE WrapScPresent(IDirect3DSwapChain9* c, const RECT* s, const RECT* t, HWND w,
+                                               const RGNDATA* r, DWORD f)
+{
+    return CountPresent("swap chain Present", g_realScPresent(c, s, t, w, r, f));
+}
+
+static void WrapDevice(IDirect3DDevice9* dev, bool ex)
+{
+    static std::mutex m;
+    std::lock_guard<std::mutex> l(m);
+    void** vt = *(void***)dev;
+    // IDirect3DDevice9: Present is slot 17. IDirect3DDevice9Ex: PresentEx is slot 121. IDirect3DSwapChain9: slot 3.
+    PatchSlot(&vt[17], (void*)WrapDevPresent, (void**)&g_realDevPresent);
+    if (ex) PatchSlot(&vt[121], (void*)WrapDevPresentEx, (void**)&g_realDevPresentEx);
+    IDirect3DSwapChain9* sc = nullptr;
+    if (SUCCEEDED(dev->GetSwapChain(0, &sc)) && sc) {
+        PatchSlot(&(*(void***)sc)[3], (void*)WrapScPresent, (void**)&g_realScPresent);
+        sc->Release();
+    }
 }
 
 static void WrapVtable(void* obj, bool ex)

@@ -26,8 +26,10 @@ inline void W7Where(const char* tag, void* a)
 inline LONG CALLBACK W7CrashVeh(EXCEPTION_POINTERS* ep)
 {
     DWORD c = ep->ExceptionRecord->ExceptionCode;
+    // e06d7363 is a C++ throw: a driver that catches its own exceptions turns them into a plain failure status,
+    // and the throw site is the only place the reason is visible.
     if (c != EXCEPTION_ACCESS_VIOLATION && c != 0xC0000374 && c != EXCEPTION_ILLEGAL_INSTRUCTION &&
-        c != EXCEPTION_STACK_OVERFLOW)
+        c != EXCEPTION_STACK_OVERFLOW && c != 0xE06D7363)
         return EXCEPTION_CONTINUE_SEARCH;
     W7Log("EXCEPTION %08lx %s %p", c,
           c == EXCEPTION_ACCESS_VIOLATION ? (ep->ExceptionRecord->ExceptionInformation[0] ? "write" : "read") : "",
