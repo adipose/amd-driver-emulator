@@ -16,6 +16,7 @@
 #include <cstring>
 #include <string>
 
+#include "guardheap.h"
 #include "kmtfake.h"
 #include "w7log.h"
 
@@ -114,6 +115,7 @@ static LONG CALLBACK Veh(EXCEPTION_POINTERS* ep)
           c == EXCEPTION_ACCESS_VIOLATION ? (ep->ExceptionRecord->ExceptionInformation[0] ? "write" : "read") : "",
           c == EXCEPTION_ACCESS_VIOLATION ? (void*)ep->ExceptionRecord->ExceptionInformation[1] : nullptr);
     Where("  at", ep->ExceptionRecord->ExceptionAddress);
+    if (c == EXCEPTION_ACCESS_VIOLATION) GuardHeapDescribe((void*)ep->ExceptionRecord->ExceptionInformation[1]);
     void** sp = (void**)ep->ContextRecord->Rsp;
     for (int i = 0, shown = 0; i < 512 && shown < 14; i++) {
         HMODULE m;
@@ -172,7 +174,7 @@ static void Round(IDirect3DDevice9* dev, int r)
 
 int wmain(int argc, wchar_t** argv)
 {
-    bool ex = false, dumpCaps = false;
+    bool ex = false, dumpCaps = false, guard = false;
     int rounds = 3;
     const wchar_t* runtime = L"drivers\\d3d9w7.dll";
     const wchar_t* umd = L"build\\nullumd.dll";
@@ -181,6 +183,7 @@ int wmain(int argc, wchar_t** argv)
         if (!wcscmp(argv[i], L"--ex")) ex = true;
         else if (!wcscmp(argv[i], L"--dump-caps")) dumpCaps = true;
         else if (!wcscmp(argv[i], L"--trace")) g_trace = true;
+        else if (!wcscmp(argv[i], L"--guard")) guard = true;
         else if (!wcscmp(argv[i], L"--rounds") && i + 1 < argc) rounds = _wtoi(argv[++i]);
         else if (!wcscmp(argv[i], L"--bp") && i + 1 < argc) {
             for (wchar_t* p = argv[++i]; *p && g_nbp < 4;) {
@@ -197,6 +200,7 @@ int wmain(int argc, wchar_t** argv)
     if (!m) { W7Log("load %ls failed: %lu", rt.c_str(), GetLastError()); return 1; }
     W7Log("runtime %ls at %p", rt.c_str(), (void*)m);
     KmtInstall(m, um.c_str());
+    if (guard) GuardHeapInstall(m);
     g_rtBase = (BYTE*)m;
     if (g_nbp) {
         AddVectoredExceptionHandler(1, BpVeh);
@@ -277,6 +281,7 @@ int wmain(int argc, wchar_t** argv)
     ULONG refs = d3d->Release();
     W7Log("d3d released, refs %lu", refs);
     DestroyWindow(w);
+    if (guard) GuardHeapReport();
     W7Log("w7host done");
     return 0;
 }

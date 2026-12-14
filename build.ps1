@@ -33,7 +33,7 @@ if ($Target -eq 'win7rt') {
     # kernel reports.
     $clu = "cl /nologo /std:c++20 /EHsc /W3 /Zi /Od /MT /LD $inc /Fo`"$out\nu_`" /Fd`"$out\nu_`" /Fe`"$out\nullumd.dll`" `"$w7\nullumd.cpp`" /link /DEBUG /EXPORT:OpenAdapter user32.lib"
     # The host: loads the Win7 runtime, hooks its kernel thunks to the fake kernel, runs a device lifecycle.
-    $clh = "cl /nologo /std:c++20 /EHsc /W3 /Zi /Od /MT $inc /Fo`"$out\w7h\\`" /Fd`"$out\w7h\\`" /Fe`"$out\w7host.exe`" `"$w7\w7host.cpp`" `"$w7\kmtfake.cpp`" /link /DEBUG user32.lib gdi32.lib psapi.lib"
+    $clh = "cl /nologo /std:c++20 /EHsc /W3 /Zi /Od /MT $inc /Fo`"$out\w7h\\`" /Fd`"$out\w7h\\`" /Fe`"$out\w7host.exe`" `"$w7\w7host.cpp`" `"$w7\kmtfake.cpp`" `"$w7\guardheap.cpp`" /link /DEBUG user32.lib gdi32.lib psapi.lib"
     if (-not (Test-Path "$out\w7h")) { New-Item -ItemType Directory "$out\w7h" | Out-Null }
     cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && $clp && $clu && $clh"
     if ($LASTEXITCODE) { throw "build failed ($LASTEXITCODE)" }

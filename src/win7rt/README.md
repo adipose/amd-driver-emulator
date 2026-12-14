@@ -51,6 +51,26 @@ adapter is enumerated with a single display-only format and `GetDeviceCaps` and 
 Win7 locks a dynamic texture with `DISCARD` through `pfnLockAsync`, not `pfnLock`. A stubbed `LockAsync`
 returns success with no memory and a pitch of 0.
 
+## Catching stale writes by the runtime
+
+`--guard` hooks the runtime's own allocators (`HeapAlloc`, `HeapFree`, `HeapDestroy`, `LocalAlloc`,
+`LocalFree` and msvcrt `malloc`, `free`, `realloc`) with `guardheap.cpp`. Each block gets pages of its own,
+ending on an uncommitted page, and a freed block's pages become `PAGE_NOACCESS` and are never reused. A read or
+write through a stale pointer then faults on the instruction that made it, and the exception log names the
+block: its size, the offset hit, and the return addresses that allocated and freed it.
+
+Every run starts with a self-test, which writes past the end of a block and after freeing one. Both must
+fault, or a clean run proves nothing:
+
+    guardheap: installed on ..., 8 import slots redirected, self-test passed (write after free and past the end both fault)
+
+The two exception lines just before it are the self-test's own faults, and are expected.
+
+First result (`w7host --guard --rounds 3`): 278 allocations, all freed, no access to any of them after its
+free, including the texture released while still bound to stage 0. That covers the runtime with a null
+driver and this host's call sequence only. It says nothing yet about a real driver's own heap use or about
+the player's call sequence.
+
 ## Reading the runtime
 
 Microsoft's public symbols for this build are `d3d9.pdb/6703F2774ABC4684B98E9358FFF7177A2/d3d9.pdb`. Its
