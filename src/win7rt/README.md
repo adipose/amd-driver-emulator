@@ -1,0 +1,66 @@
+# win7rt: Windows 7's D3D9 runtime over a faked kernel
+
+The purpose is to run the Windows 7 SP1 `d3d9.dll` that affected users of mpc-hc issue 4257 had
+(6.1.7601.17514, timestamp 4ce7c5a4) inside a modern Windows 10 process, with no GPU and no Windows 7
+kernel. A player's whole D3D9 lifecycle can then be run through the real runtime code, with its heap
+work happening in our process where page heap and the watchpoint tools can see it.
+
+The runtime reaches the kernel only through its imported `GDI32!D3DKMT*` thunks (about 60 of them), and
+reaches the driver only through the user-mode driver it loads by the name the kernel reports. So:
+
+1. `kmtfake.cpp` patches the runtime's import table. The D3DKMT calls go to a fake kernel: one adapter, one
+   display mode, allocations backed by `VirtualAlloc`, a command buffer that is accepted and discarded.
+   `KERNEL32!GetProcAddress` is hooked too, for the D3DKMT functions the runtime looks up by name.
+2. `nullumd.cpp` is the user-mode driver. Its caps and format list come from this machine's own D3D9, through
+   the public API, so nothing is invented. Resources get heap memory, locks return it, and every other device
+   function is a stub that logs its first call.
+3. `w7host.cpp` loads the runtime, installs the fake kernel and runs a renderer-shaped lifecycle: create the
+   device, then per round a dynamic texture, a render target and a sysmem surface, lock, draw, present, and
+   release the texture while it is still bound. Then `Reset`, another round, and teardown.
+
+## Setup
+
+The runtime is not in the repo. Copy it out of a Windows 7 SP1 x64 image and fix its one import that Windows
+10 lacks (`USER32!SfmDxGetSwapChainStats`, which is renamed to `GetSysColor`, an import d3d9 does not
+otherwise have; `kmtfake` points that slot at a stub):
+
+    py -I tools\patch-w7-import.py <win7>\Windows\System32\d3d9.dll drivers\d3d9w7.dll
+
+`third_party\wdk-include` must hold the WDK's `d3dumddi.h`, `d3dkmthk.h` and friends (copied from the
+main checkout; ignored by git). Then:
+
+    .\build.ps1 -Target win7rt
+    $env:W7RT_LOG = "$PWD\build\w7host.log"
+    build\w7host.exe --rounds 3
+
+`w7probe.exe` loads the runtime with no fake kernel at all. On a real Windows 10 kernel it loads the
+machine's own driver and dies inside it, which is why the fake kernel exists.
+
+## Things that had to be right
+
+The structures are Windows 7's, which are shorter than the current WDK's. Never write the Windows 8 fields:
+`D3DKMT_CREATECONTEXT::CommandBuffer`, `D3DKMT_LOCK::GpuVirtualAddress`, and the `D3DKMT_RENDER` fields after
+`QueuedBufferCount`. The driver is built with `D3D_UMD_INTERFACE_VERSION` 0x2003 (Windows 7) so its tables
+are the size the runtime expects.
+
+Win7's `IsD3DHALSupported` refuses a HAL whose `PrimitiveMiscCaps` lacks 0x2000 (`D3DPMISCCAPS_FOGINFVF`).
+Real drivers report it but the public `GetDeviceCaps` strips it, so `nullumd` adds it back. Without it the
+adapter is enumerated with a single display-only format and `GetDeviceCaps` and `CreateDevice` both return
+`D3DERR_NOTAVAILABLE`.
+
+Win7 locks a dynamic texture with `DISCARD` through `pfnLockAsync`, not `pfnLock`. A stubbed `LockAsync`
+returns success with no memory and a pitch of 0.
+
+## Reading the runtime
+
+Microsoft's public symbols for this build are `d3d9.pdb/6703F2774ABC4684B98E9358FFF7177A2/d3d9.pdb`. Its
+addresses need the OMAP remapping Windows 7 system DLLs were built with, so read them through dbghelp
+(`symdump.py` in the issue 4257 tools), not straight from the PDB.
+
+`w7host` has two switches for watching the runtime from the inside:
+
+    --bp RVA[,RVA...]   up to four hardware execute breakpoints in the runtime; each hit logs the registers
+    --trace             with --bp: single-step from each hit to the function's return, logging taken branches
+
+`--trace --bp 193d0` is how the `FOGINFVF` check was found: the branch out to the failure path showed at
+once.
