@@ -34,6 +34,17 @@ inline LONG CALLBACK W7CrashVeh(EXCEPTION_POINTERS* ep)
           c == EXCEPTION_ACCESS_VIOLATION ? (void*)ep->ExceptionRecord->ExceptionInformation[1] : nullptr);
     W7Where("  at", ep->ExceptionRecord->ExceptionAddress);
     if (c == EXCEPTION_ACCESS_VIOLATION) GuardHeapDescribe((void*)ep->ExceptionRecord->ExceptionInformation[1]);
+    // The call chain, unwound from the faulting context with the modules' unwind data.
+    CONTEXT ctx = *ep->ContextRecord;
+    for (int i = 0; i < 24 && ctx.Rip; i++) {
+        W7Where("  frame", (void*)ctx.Rip);
+        DWORD64 base;
+        PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(ctx.Rip, &base, nullptr);
+        if (!f) { ctx.Rip = *(DWORD64*)ctx.Rsp; ctx.Rsp += 8; continue; } // a leaf function
+        void* handlerData;
+        DWORD64 frame;
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, ctx.Rip, f, &ctx, &handlerData, &frame, nullptr);
+    }
     void** sp = (void**)ep->ContextRecord->Rsp;
     for (int i = 0, shown = 0; i < 512 && shown < 14; i++) {
         HMODULE m;

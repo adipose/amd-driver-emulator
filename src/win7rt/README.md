@@ -96,6 +96,20 @@ processes share, so the proxy answers that read inside the process instead (`W7R
 patches MPCVR's `RegQueryValueExW` import from a DLL load notification). Same lifecycle, guard on: exit code 0,
 580 draws, 972 runtime heap blocks, all freed, none touched after free.
 
+`W7RT_GUARD_MODULES="exe;MpcVideoRenderer;evr;dxva2"` puts more modules on the guarded heap besides the runtime:
+the exe from before its CRT starts, modules already loaded from the proxy's load, later ones as they load. Then a
+stale access to any of their freed blocks faults too, whoever makes it. That took `HeapReAlloc`, `HeapSize`,
+`LocalReAlloc` and `calloc` (a statically linked CRT and MFC use them), the `api-ms-win-core-heap-*` import names
+system DLLs use, and `__dllonexit`: a msvcrt DLL's atexit table is our `malloc` block grown by msvcrt's internal
+`realloc`, so it is moved back to msvcrt's heap first. Freed blocks are decommitted, not just protected.
+
+mpc-hc with all of those guarded, play 12 s, pause, close (the theme menus are destroyed on that close):
+
+| Renderer | Exit | Draws | Guarded blocks (player / renderer / EVR / DXVA2 / runtime) | Touched after free |
+|---|---|---|---|---|
+| EVR-CP | 0 | 282 | 30452 / - / 3215 / 307 / 1602 | none |
+| MPCVR on D3D9 | 0 | 572 | 29547 / 283 / - / 5 / 968 | none |
+
 Two more things the fake kernel had to get right for this:
 
 - Display modes need `Flags.ValidatedAgainstMonitorCaps`. Win7's `BuildModeTableLH` counts only validated modes,

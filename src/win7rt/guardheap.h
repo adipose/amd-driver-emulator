@@ -5,8 +5,9 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
-// Redirect `target`'s HeapAlloc/HeapFree/HeapDestroy, LocalAlloc/LocalFree and msvcrt malloc/free/realloc to the
-// guarded allocator. Returns the number of import slots changed.
+// Redirect `target`'s HeapAlloc/HeapReAlloc/HeapSize/HeapFree/HeapDestroy, LocalAlloc/LocalFree and msvcrt
+// malloc/free/realloc to the guarded allocator. Can be called for several modules, also under the loader lock
+// (it loads nothing). Returns the number of import slots changed.
 int GuardHeapInstall(HMODULE target);
 
 // If `addr` is inside a guarded block, alive or freed, log what it is: size, offset, and the return addresses of

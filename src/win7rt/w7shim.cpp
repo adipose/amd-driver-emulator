@@ -8,13 +8,15 @@
 //   W7RT_LOG    log file (shared with the fake kernel, the null driver and the guard)
 //   W7RT_GUARD  1 to put every runtime heap block on guarded pages (guardheap.h)
 //   W7RT_STACKS seconds after the first Direct3DCreate9 call to log every thread's stack, e.g. "10,20"
-//   W7RT_REG_DWORD, W7RT_REG_MODULE  registry values to answer for one module, see InstallRegOverrides
+//   W7RT_GUARD_MODULES  more modules for the guarded heap, e.g. "exe;MpcVideoRenderer", see InGuardList
+//   W7RT_REG_DWORD, W7RT_REG_MODULE  registry values to answer for one module, see HookRegQueryValueExW
 //
 // The runtime is loaded and hooked on the first Direct3DCreate9 call, outside the loader lock. DllMain only
 // registers for DLL load notifications, for the registry overrides.
 
 #include <windows.h>
 #include <winternl.h>
+#include <psapi.h>
 #include <d3d9.h>
 #include <cwchar>
 #include <mutex>
@@ -45,6 +47,7 @@
 static HINSTANCE g_self;
 static HMODULE g_rt;
 static std::once_flag g_once;
+static wchar_t g_guardModules[256]; // W7RT_GUARD_MODULES, see InGuardList
 
 static void Beside(wchar_t* out, const wchar_t* name)
 {
@@ -56,7 +59,7 @@ static void Beside(wchar_t* out, const wchar_t* name)
 static void Init()
 {
     std::call_once(g_once, [] {
-        AddVectoredExceptionHandler(1, W7CrashVeh);
+        if (!g_guardModules[0]) AddVectoredExceptionHandler(1, W7CrashVeh); // else added already, at load
         W7StartStackTimer();
         wchar_t rt[MAX_PATH], umd[MAX_PATH], exe[MAX_PATH];
         Beside(rt, L"d3d9w7.dll");
@@ -223,9 +226,29 @@ struct LdrDllLoadedData { ULONG Flags; const UNICODE_STRING* FullDllName; const 
 using LdrNotifyFn = VOID(CALLBACK*)(ULONG reason, const LdrDllLoadedData* data, PVOID ctx);
 using LdrRegisterFn = LONG(NTAPI*)(ULONG flags, LdrNotifyFn fn, PVOID ctx, PVOID* cookie);
 
+// W7RT_GUARD_MODULES: more modules to put on the guarded heap besides the runtime, as a ';' list of file name
+// prefixes, e.g. "exe;MpcVideoRenderer". "exe" is the main executable, guarded from before its CRT starts; the
+// others are guarded as they load, before their own DllMain runs. Each module's blocks are then caught being used
+// after that module frees them, whoever does the using. (g_guardModules is declared at the top, for Init.)
+
+static bool InGuardList(const wchar_t* name, size_t len)
+{
+    wchar_t list[256];
+    wcscpy_s(list, g_guardModules);
+    wchar_t* ctx = nullptr;
+    for (wchar_t* t = wcstok_s(list, L";", &ctx); t; t = wcstok_s(nullptr, L";", &ctx)) {
+        size_t n = wcslen(t);
+        if (n && n <= len && !_wcsnicmp(name, t, n)) return true;
+    }
+    return false;
+}
+
 static VOID CALLBACK OnDllNotification(ULONG reason, const LdrDllLoadedData* d, PVOID)
 {
     if (reason != 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */ || !d->BaseDllName) return;
+    if (g_guardModules[0] && InGuardList(d->BaseDllName->Buffer, d->BaseDllName->Length / sizeof(wchar_t)))
+        GuardHeapInstall((HMODULE)d->DllBase);
+    if (!g_regOverrideCount) return;
     size_t n = wcslen(g_regModule);
     if (d->BaseDllName->Length / sizeof(wchar_t) < n || _wcsnicmp(d->BaseDllName->Buffer, g_regModule, n)) return;
     auto mod = (HMODULE)d->DllBase;
@@ -236,12 +259,31 @@ static VOID CALLBACK OnDllNotification(ULONG reason, const LdrDllLoadedData* d, 
           o ? "hooked" : "NOT FOUND");
 }
 
-// Runs in DllMain: only reads the environment and registers the notification, which is allowed under the loader
-// lock. The patching itself happens in the notification, before the module's own DllMain runs.
-static void InstallRegOverrides()
+// Runs in DllMain, before the exe's CRT has started: reads the environment, guards the exe if asked, and registers
+// the load notification, none of which loads a library. The other patching happens in the notification, before
+// each module's own DllMain runs.
+static void InstallLoadHooks()
 {
-    wchar_t spec[512];
-    if (!GetEnvironmentVariableW(L"W7RT_REG_DWORD", spec, 512)) return;
+    if (GetEnvironmentVariableW(L"W7RT_GUARD_MODULES", g_guardModules, 256)) {
+        // A fault in a guarded module can come long before the first Direct3DCreate9, where Init adds this.
+        AddVectoredExceptionHandler(1, W7CrashVeh);
+        wchar_t padded[260];
+        swprintf_s(padded, L";%s;", g_guardModules);
+        if (wcsstr(padded, L";exe;")) GuardHeapInstall(GetModuleHandleW(nullptr));
+        // Modules loaded before this one (the exe's other static imports, dxva2 among them) get no load
+        // notification. Their blocks from before this point stay on the real heap, which the guard passes through.
+        HMODULE mods[512];
+        DWORD bytes = 0;
+        K32EnumProcessModules(GetCurrentProcess(), mods, sizeof mods, &bytes);
+        for (DWORD i = 1; i < bytes / sizeof(HMODULE) && i < 512; i++) { // 0 is the exe
+            wchar_t name[MAX_PATH];
+            if (K32GetModuleBaseNameW(GetCurrentProcess(), mods[i], name, MAX_PATH) && mods[i] != g_self &&
+                InGuardList(name, wcslen(name)))
+                GuardHeapInstall(mods[i]);
+        }
+    }
+    wchar_t spec[512] = L"";
+    GetEnvironmentVariableW(L"W7RT_REG_DWORD", spec, 512);
     GetEnvironmentVariableW(L"W7RT_REG_MODULE", g_regModule, 64);
     wchar_t* ctx = nullptr;
     for (wchar_t* item = wcstok_s(spec, L";", &ctx); item && g_regOverrideCount < 16; item = wcstok_s(nullptr, L";", &ctx)) {
@@ -262,7 +304,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID)
     if (reason == DLL_PROCESS_ATTACH) {
         g_self = h;
         DisableThreadLibraryCalls(h);
-        InstallRegOverrides();
+        InstallLoadHooks();
     } else if (reason == DLL_PROCESS_DETACH) {
         GuardHeapReport();
         W7Log("w7shim: process detach");
