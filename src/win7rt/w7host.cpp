@@ -2,7 +2,7 @@
 // (kmtfake.cpp) and the null user-mode driver (nullumd.dll). Runs a device lifecycle shaped like a video renderer's:
 // create, textures and a render target, bind, draw, present, release while bound, reset, destroy.
 //
-//   w7host [--ex] [--rounds N] [--dump-caps] [--bp RVA[,RVA...] [--trace]] [runtime.dll] [nullumd.dll]
+//   w7host [--ex] [--evrcp] [--adapter N] [--rounds N] [--dump-caps] [--bp RVA[,RVA...] [--trace]] [runtime.dll] [nullumd.dll]
 //
 // --dump-caps and the RVAs in it are for d3d9.dll 6.1.7601.17514 only. See README.md for --bp and --trace.
 //
@@ -19,20 +19,7 @@
 #include "guardheap.h"
 #include "kmtfake.h"
 #include "w7log.h"
-
-static void Where(const char* tag, void* a)
-{
-    HMODULE m = nullptr;
-    char name[MAX_PATH] = "?";
-    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           (LPCSTR)a, &m)) {
-        GetModuleFileNameA(m, name, MAX_PATH);
-        W7Log("%s %s+0x%llx", tag, strrchr(name, '\\') ? strrchr(name, '\\') + 1 : name,
-              (unsigned long long)((char*)a - (char*)m));
-    } else {
-        W7Log("%s %p", tag, a);
-    }
-}
+#include "w7veh.h"
 
 // --bp RVA[,RVA...] : up to four hardware execute breakpoints in the runtime. Each hit logs the registers and the
 // first qwords at [rsp], then execution resumes. Armed by raising kArmBp, whose handler loads the debug registers.
@@ -65,18 +52,23 @@ static LONG CALLBACK BpVeh(EXCEPTION_POINTERS* ep)
     ULONG_PTR rva = (ULONG_PTR)((BYTE*)c->Rip - g_rtBase);
     // --trace: a breakpoint hit starts single-stepping. Each step that moved backwards or more than 15 bytes forward
     // (longer than any instruction, so a taken branch) is logged as "from -> to", which shows the branch path through
-    // a check function; a short forward jump can go unseen. Stepping stops on leaving the runtime, on the return out
-    // of the function the breakpoint was in (rsp above its entry value), or after 4000 steps.
+    // a check function; a short forward jump can go unseen. Stepping stops on the return out
+    // of the function the breakpoint was in (rsp above its entry value), or after 200000 steps.
     static ULONG_PTR prev;
     static DWORD64 entryRsp;
     static int steps;
     bool drHit = (c->Dr6 & 0xf) != 0;
     c->Dr6 = 0; // the B0-B3 bits are sticky
     if (g_trace && !drHit && steps > 0) {
-        if (rva < prev || rva > prev + 15)
-            W7Log("   step %llx -> %llx", (unsigned long long)prev, (unsigned long long)rva);
-        prev = rva;
-        if (c->Rsp > entryRsp || --steps == 0 || rva >= 0x400000) {
+        // Outside the runtime (a call into ntdll, the CRT, the fake kernel) steps are taken but not logged; the
+        // return into the runtime shows as one jump.
+        bool inRt = rva < 0x400000;
+        if (inRt) {
+            if (rva < prev || rva > prev + 15)
+                W7Log("   step %llx -> %llx", (unsigned long long)prev, (unsigned long long)rva);
+            prev = rva;
+        }
+        if (c->Rsp > entryRsp || --steps == 0) {
             steps = 0;
             c->EFlags &= ~0x100ull;
             W7Log("   trace end at %llx", (unsigned long long)rva);
@@ -86,7 +78,7 @@ static LONG CALLBACK BpVeh(EXCEPTION_POINTERS* ep)
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     if (g_trace && drHit) {
-        steps = 4000;
+        steps = 200000;
         entryRsp = c->Rsp;
         prev = rva;
         c->EFlags |= 0x100;
@@ -103,29 +95,6 @@ static LONG CALLBACK BpVeh(EXCEPTION_POINTERS* ep)
     }
     c->EFlags |= 0x10000; // RF: resume without re-hitting the execute breakpoint
     return EXCEPTION_CONTINUE_EXECUTION;
-}
-
-static LONG CALLBACK Veh(EXCEPTION_POINTERS* ep)
-{
-    DWORD c = ep->ExceptionRecord->ExceptionCode;
-    if (c != EXCEPTION_ACCESS_VIOLATION && c != 0xC0000374 && c != EXCEPTION_ILLEGAL_INSTRUCTION &&
-        c != EXCEPTION_STACK_OVERFLOW)
-        return EXCEPTION_CONTINUE_SEARCH;
-    W7Log("EXCEPTION %08lx %s %p", c,
-          c == EXCEPTION_ACCESS_VIOLATION ? (ep->ExceptionRecord->ExceptionInformation[0] ? "write" : "read") : "",
-          c == EXCEPTION_ACCESS_VIOLATION ? (void*)ep->ExceptionRecord->ExceptionInformation[1] : nullptr);
-    Where("  at", ep->ExceptionRecord->ExceptionAddress);
-    if (c == EXCEPTION_ACCESS_VIOLATION) GuardHeapDescribe((void*)ep->ExceptionRecord->ExceptionInformation[1]);
-    void** sp = (void**)ep->ContextRecord->Rsp;
-    for (int i = 0, shown = 0; i < 512 && shown < 14; i++) {
-        HMODULE m;
-        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               (LPCSTR)sp[i], &m) && m != GetModuleHandleA("kernel32.dll")) {
-            Where("  stack", sp[i]);
-            shown++;
-        }
-    }
-    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 static std::wstring Full(const wchar_t* p)
@@ -174,7 +143,8 @@ static void Round(IDirect3DDevice9* dev, int r)
 
 int wmain(int argc, wchar_t** argv)
 {
-    bool ex = false, dumpCaps = false, guard = false;
+    bool ex = false, dumpCaps = false, guard = false, evrcp = false;
+    UINT adapter = 0;
     int rounds = 3;
     const wchar_t* runtime = L"drivers\\d3d9w7.dll";
     const wchar_t* umd = L"build\\nullumd.dll";
@@ -184,6 +154,8 @@ int wmain(int argc, wchar_t** argv)
         else if (!wcscmp(argv[i], L"--dump-caps")) dumpCaps = true;
         else if (!wcscmp(argv[i], L"--trace")) g_trace = true;
         else if (!wcscmp(argv[i], L"--guard")) guard = true;
+        else if (!wcscmp(argv[i], L"--evrcp")) evrcp = ex = true;
+        else if (!wcscmp(argv[i], L"--adapter") && i + 1 < argc) adapter = _wtoi(argv[++i]);
         else if (!wcscmp(argv[i], L"--rounds") && i + 1 < argc) rounds = _wtoi(argv[++i]);
         else if (!wcscmp(argv[i], L"--bp") && i + 1 < argc) {
             for (wchar_t* p = argv[++i]; *p && g_nbp < 4;) {
@@ -194,7 +166,7 @@ int wmain(int argc, wchar_t** argv)
         else if (pos == 0) { runtime = argv[i]; pos++; }
         else { umd = argv[i]; pos++; }
     }
-    AddVectoredExceptionHandler(1, Veh);
+    AddVectoredExceptionHandler(1, W7CrashVeh);
     std::wstring rt = Full(runtime), um = Full(umd);
     HMODULE m = LoadLibraryExW(rt.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     if (!m) { W7Log("load %ls failed: %lu", rt.c_str(), GetLastError()); return 1; }
@@ -264,12 +236,26 @@ int wmain(int argc, wchar_t** argv)
     pp.hDeviceWindow = w;
     IDirect3DDevice9* dev = nullptr;
     DWORD flags = D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_MULTITHREADED | D3DCREATE_FPU_PRESERVE;
+    if (evrcp) { // the windowed device EVR-CP asks for (DX9AllocatorPresenter.cpp, CreateDevice)
+        D3DDISPLAYMODEEX dm = {sizeof(dm)};
+        D3DDISPLAYROTATION rot = D3DDISPLAYROTATION_IDENTITY;
+        CHECK("GetAdapterDisplayModeEx", d3dex->GetAdapterDisplayModeEx(adapter, &dm, &rot));
+        W7Log("  mode %ux%u %uHz fmt %d scanline %d rotation %d", dm.Width, dm.Height, dm.RefreshRate, (int)dm.Format,
+              (int)dm.ScanLineOrdering, (int)rot);
+        D3DDISPLAYMODE dm9 = {};
+        CHECK("GetAdapterDisplayMode", d3dex->GetAdapterDisplayMode(adapter, &dm9));
+        pp.SwapEffect = D3DSWAPEFFECT_COPY;
+        pp.Flags = D3DPRESENTFLAG_VIDEO;
+        pp.BackBufferCount = 1;
+        pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+        flags |= D3DCREATE_ENABLE_PRESENTSTATS;
+    }
     if (ex) {
         IDirect3DDevice9Ex* dx = nullptr;
-        CHECK("CreateDeviceEx", d3dex->CreateDeviceEx(0, D3DDEVTYPE_HAL, w, flags, &pp, nullptr, &dx));
+        CHECK("CreateDeviceEx", d3dex->CreateDeviceEx(adapter, D3DDEVTYPE_HAL, w, flags, &pp, nullptr, &dx));
         dev = dx;
     } else {
-        CHECK("CreateDevice", d3d->CreateDevice(0, D3DDEVTYPE_HAL, w, flags, &pp, &dev));
+        CHECK("CreateDevice", d3d->CreateDevice(adapter, D3DDEVTYPE_HAL, w, flags, &pp, &dev));
     }
     if (dev) {
         for (int r = 0; r < rounds; r++) Round(dev, r);

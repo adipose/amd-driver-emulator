@@ -1,0 +1,163 @@
+// w7shim: a proxy d3d9.dll that puts Windows 7's own D3D9 runtime under a real application. Dropped beside an exe
+// together with d3d9w7.dll (the patched Win7 runtime, see tools\patch-w7-import.py) and nullumd.dll, it answers
+// Direct3DCreate9 and Direct3DCreate9Ex from the Win7 runtime running over the fake kernel, and forwards the
+// runtime's other exports to it (the pragmas below). Every module in the process that asks for "d3d9.dll" gets this one,
+// because the loader matches an already loaded module by name.
+//
+// Environment, all optional:
+//   W7RT_LOG    log file (shared with the fake kernel, the null driver and the guard)
+//   W7RT_GUARD  1 to put every runtime heap block on guarded pages (guardheap.h)
+//   W7RT_STACKS seconds after the first Direct3DCreate9 call to log every thread's stack, e.g. "10,20"
+//
+// Nothing happens in DllMain: the runtime is loaded and hooked on the first Direct3DCreate9 call, outside the
+// loader lock.
+
+#include <d3d9.h>
+#include <cwchar>
+#include <mutex>
+
+#include "guardheap.h"
+#include "kmtfake.h"
+#include "w7log.h"
+#include "w7stacks.h"
+#include "w7veh.h"
+
+// The runtime's other exports, forwarded to it at their Win7 ordinals. Here rather than in w7shim.def, where
+// link.exe reported every forwarder as an unresolved symbol.
+#pragma comment(linker, "/EXPORT:Direct3DShaderValidatorCreate9=d3d9w7.Direct3DShaderValidatorCreate9,@1")
+#pragma comment(linker, "/EXPORT:PSGPError=d3d9w7.PSGPError,@2")
+#pragma comment(linker, "/EXPORT:PSGPSampleTexture=d3d9w7.PSGPSampleTexture,@3")
+#pragma comment(linker, "/EXPORT:D3DPERF_BeginEvent=d3d9w7.D3DPERF_BeginEvent,@4")
+#pragma comment(linker, "/EXPORT:D3DPERF_EndEvent=d3d9w7.D3DPERF_EndEvent,@5")
+#pragma comment(linker, "/EXPORT:D3DPERF_GetStatus=d3d9w7.D3DPERF_GetStatus,@6")
+#pragma comment(linker, "/EXPORT:D3DPERF_QueryRepeatFrame=d3d9w7.D3DPERF_QueryRepeatFrame,@7")
+#pragma comment(linker, "/EXPORT:D3DPERF_SetMarker=d3d9w7.D3DPERF_SetMarker,@8")
+#pragma comment(linker, "/EXPORT:D3DPERF_SetOptions=d3d9w7.D3DPERF_SetOptions,@9")
+#pragma comment(linker, "/EXPORT:D3DPERF_SetRegion=d3d9w7.D3DPERF_SetRegion,@10")
+#pragma comment(linker, "/EXPORT:DebugSetLevel=d3d9w7.DebugSetLevel,@11")
+#pragma comment(linker, "/EXPORT:DebugSetMute=d3d9w7.DebugSetMute,@12")
+
+static HINSTANCE g_self;
+static HMODULE g_rt;
+static std::once_flag g_once;
+
+static void Beside(wchar_t* out, const wchar_t* name)
+{
+    GetModuleFileNameW(g_self, out, MAX_PATH);
+    wchar_t* slash = wcsrchr(out, L'\\');
+    wcscpy_s(slash ? slash + 1 : out, MAX_PATH - (slash ? slash + 1 - out : 0), name);
+}
+
+static void Init()
+{
+    std::call_once(g_once, [] {
+        AddVectoredExceptionHandler(1, W7CrashVeh);
+        W7StartStackTimer();
+        wchar_t rt[MAX_PATH], umd[MAX_PATH], exe[MAX_PATH];
+        Beside(rt, L"d3d9w7.dll");
+        Beside(umd, L"nullumd.dll");
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        W7Log("w7shim: in %ls (pid %lu)", exe, GetCurrentProcessId());
+        g_rt = LoadLibraryExW(rt, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (!g_rt) { W7Log("w7shim: load %ls failed: %lu", rt, GetLastError()); return; }
+        KmtInstall(g_rt, umd);
+        wchar_t guard[8] = L"";
+        if (GetEnvironmentVariableW(L"W7RT_GUARD", guard, 8) && guard[0] == L'1') GuardHeapInstall(g_rt);
+    });
+}
+
+// The runtime's IDirect3D9(Ex) vtable is shared by every object of that kind it hands out, so wrapping two of its
+// slots once logs every device the application asks for, with the arguments, whichever thread asks.
+static void LogPP(const D3DPRESENT_PARAMETERS* pp)
+{
+    if (!pp) return;
+    W7Log("w7shim:   pp %ux%u fmt %d count %u ms %d swap %d hwnd %p windowed %d autodepth %d flags %08lx rate %u "
+          "interval %08x",
+          pp->BackBufferWidth, pp->BackBufferHeight, (int)pp->BackBufferFormat, pp->BackBufferCount,
+          (int)pp->MultiSampleType, (int)pp->SwapEffect, (void*)pp->hDeviceWindow, pp->Windowed,
+          pp->EnableAutoDepthStencil, pp->Flags, pp->FullScreen_RefreshRateInHz, pp->PresentationInterval);
+}
+
+using CreateDeviceFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3D9*, UINT, D3DDEVTYPE, HWND, DWORD,
+                                                   D3DPRESENT_PARAMETERS*, IDirect3DDevice9**);
+using CreateDeviceExFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3D9Ex*, UINT, D3DDEVTYPE, HWND, DWORD,
+                                                     D3DPRESENT_PARAMETERS*, D3DDISPLAYMODEEX*,
+                                                     IDirect3DDevice9Ex**);
+static CreateDeviceFn g_realCreateDevice;
+static CreateDeviceExFn g_realCreateDeviceEx;
+
+static HRESULT STDMETHODCALLTYPE WrapCreateDevice(IDirect3D9* d, UINT a, D3DDEVTYPE t, HWND focus, DWORD flags,
+                                                  D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out)
+{
+    W7Log("w7shim: CreateDevice adapter %u of %u type %d focus %p flags %08lx (thread %lu)", a,
+          d->GetAdapterCount(), (int)t, (void*)focus, flags, GetCurrentThreadId());
+    LogPP(pp);
+    HRESULT hr = g_realCreateDevice(d, a, t, focus, flags, pp, out);
+    W7Log("w7shim: CreateDevice hr=%08lx -> %p", (unsigned long)hr, out ? (void*)*out : nullptr);
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE WrapCreateDeviceEx(IDirect3D9Ex* d, UINT a, D3DDEVTYPE t, HWND focus, DWORD flags,
+                                                    D3DPRESENT_PARAMETERS* pp, D3DDISPLAYMODEEX* mode,
+                                                    IDirect3DDevice9Ex** out)
+{
+    W7Log("w7shim: CreateDeviceEx adapter %u of %u type %d focus %p flags %08lx mode %p (thread %lu)", a,
+          d->GetAdapterCount(), (int)t, (void*)focus, flags, (void*)mode, GetCurrentThreadId());
+    LogPP(pp);
+    if (mode) W7Log("w7shim:   mode %ux%u %uHz fmt %d", mode->Width, mode->Height, mode->RefreshRate, (int)mode->Format);
+    HRESULT hr = g_realCreateDeviceEx(d, a, t, focus, flags, pp, mode, out);
+    W7Log("w7shim: CreateDeviceEx hr=%08lx -> %p", (unsigned long)hr, out ? (void*)*out : nullptr);
+    return hr;
+}
+
+static void PatchSlot(void** slot, void* to, void** real)
+{
+    if (*slot == to) return; // this vtable is already wrapped
+    DWORD old;
+    VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old);
+    if (!*real) *real = *slot;
+    *slot = to;
+    VirtualProtect(slot, sizeof(void*), old, &old);
+}
+
+static void WrapVtable(void* obj, bool ex)
+{
+    static std::mutex m;
+    std::lock_guard<std::mutex> l(m);
+    void** vt = *(void***)obj;
+    // IUnknown (3) + IDirect3D9 puts CreateDevice at slot 16. IDirect3D9Ex adds four: CreateDeviceEx is slot 20.
+    PatchSlot(&vt[16], (void*)WrapCreateDevice, (void**)&g_realCreateDevice);
+    if (ex) PatchSlot(&vt[20], (void*)WrapCreateDeviceEx, (void**)&g_realCreateDeviceEx);
+}
+
+extern "C" IDirect3D9* WINAPI Direct3DCreate9(UINT sdk)
+{
+    Init();
+    auto fn = g_rt ? (IDirect3D9*(WINAPI*)(UINT))GetProcAddress(g_rt, "Direct3DCreate9") : nullptr;
+    IDirect3D9* d = fn ? fn(sdk) : nullptr;
+    W7Log("w7shim: Direct3DCreate9(%u) -> %p", sdk, (void*)d);
+    if (d) WrapVtable(d, false);
+    return d;
+}
+
+extern "C" HRESULT WINAPI Direct3DCreate9Ex(UINT sdk, IDirect3D9Ex** out)
+{
+    Init();
+    auto fn = g_rt ? (HRESULT(WINAPI*)(UINT, IDirect3D9Ex**))GetProcAddress(g_rt, "Direct3DCreate9Ex") : nullptr;
+    HRESULT hr = fn ? fn(sdk, out) : E_NOTIMPL;
+    W7Log("w7shim: Direct3DCreate9Ex(%u) hr=%08lx -> %p", sdk, (unsigned long)hr, out ? (void*)*out : nullptr);
+    if (SUCCEEDED(hr) && out && *out) WrapVtable(*out, true);
+    return hr;
+}
+
+BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID)
+{
+    if (reason == DLL_PROCESS_ATTACH) {
+        g_self = h;
+        DisableThreadLibraryCalls(h);
+    } else if (reason == DLL_PROCESS_DETACH) {
+        GuardHeapReport();
+        W7Log("w7shim: process detach");
+    }
+    return TRUE;
+}

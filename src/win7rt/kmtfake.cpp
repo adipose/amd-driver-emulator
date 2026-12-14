@@ -51,6 +51,10 @@ static void FillMode(D3DKMT_DISPLAYMODE* m)
     m->DisplayOrientation = D3DDDI_ROTATION_IDENTITY;
     m->DisplayFixedOutput = 0;
     m->Flags = {};
+    // Win7's BuildModeTableLH counts only modes the kernel says it checked against the monitor. Without this the
+    // mode table is empty and GetAdapterDisplayMode(Ex) return D3DERR_NOTAVAILABLE, which is what EVR-CP calls
+    // before creating its device.
+    m->Flags.ValidatedAgainstMonitorCaps = 1;
 }
 
 // ---- the faked thunks ------------------------------------------------------------------------------------------

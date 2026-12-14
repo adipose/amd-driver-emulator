@@ -18,11 +18,13 @@
 #include <windows.h>
 #include <d3d9.h>
 #include <d3dumddi.h>
+#include <cstdio>
 #include <cstring>
 #include <algorithm>
 #include <utility>
 #include <vector>
 
+#include "devfunc_names.h"
 #include "w7log.h"
 
 static HANDLE g_heap;
@@ -252,15 +254,33 @@ static HRESULT APIENTRY ValidateDevice(HANDLE, D3DDDIARG_VALIDATETEXTURESTAGESTA
 { a->NumPasses = 1; return S_OK; }
 static HRESULT APIENTRY GetInfo(HANDLE, UINT id, void* p, UINT size)
 { if (p && size) memset(p, 0, size); W7Log("nullumd: GetInfo %u size %u", id, size); return S_OK; }
-static HRESULT APIENTRY DestroyDevice(HANDLE h)
-{ W7Log("nullumd: DestroyDevice %p", h); return S_OK; }
-
 // Everything else: succeed, do nothing. The x64 calling convention makes one body valid for every signature; the
-// index into the table is kept so the log can say which function was called the first time it is.
+// index into the table is kept so the log can name the function the first time it is called, and so DestroyDevice
+// can say how often each one was (which shows whether frames really went through the runtime).
 static volatile LONG g_seen[256];
+static volatile LONG g_calls[256];
+constexpr int kFuncCount = sizeof(D3DDDI_DEVICEFUNCS) / sizeof(void*);
+static_assert(sizeof(kDeviceFuncNames) / sizeof(kDeviceFuncNames[0]) == kFuncCount,
+              "devfunc_names.h is out of step with d3dumddi.h: rerun tools/gen-devfunc-names.py");
 template <int N> static HRESULT APIENTRY Stub(HANDLE, void*, void*, void*)
 {
-    if (N < 256 && !InterlockedExchange(&g_seen[N], 1)) W7Log("nullumd: device func #%d first call", N);
+    InterlockedIncrement(&g_calls[N]);
+    if (!InterlockedExchange(&g_seen[N], 1)) W7Log("nullumd: %s (#%d) first call", kDeviceFuncNames[N], N);
+    return S_OK;
+}
+
+static HRESULT APIENTRY DestroyDevice(HANDLE h)
+{
+    W7Log("nullumd: DestroyDevice %p; stub calls so far, all devices:", h);
+    char line[512] = "";
+    for (int i = 0; i < kFuncCount; i++) {
+        if (!g_calls[i]) continue;
+        char item[96];
+        sprintf_s(item, " %s=%ld", kDeviceFuncNames[i] + 3, g_calls[i]);
+        if (strlen(line) + strlen(item) > 140) { W7Log("nullumd:  %s", line); line[0] = 0; }
+        strcat_s(line, item);
+    }
+    if (line[0]) W7Log("nullumd:  %s", line);
     return S_OK;
 }
 template <int... I> static void FillStubs(void** t, std::integer_sequence<int, I...>)
@@ -272,9 +292,8 @@ static HRESULT APIENTRY CreateDevice(HANDLE hAdapter, D3DDDIARG_CREATEDEVICE* a)
 {
     W7Log("nullumd: CreateDevice interface %x version %x runtime handle %p", a->Interface, a->Version, a->hDevice);
     D3DDDI_DEVICEFUNCS* f = a->pDeviceFuncs;
-    constexpr int n = sizeof(D3DDDI_DEVICEFUNCS) / sizeof(void*);
-    static_assert(n < 256, "table larger than the stub set");
-    FillStubs((void**)f, std::make_integer_sequence<int, n>());
+    static_assert(kFuncCount < 256, "table larger than the stub set");
+    FillStubs((void**)f, std::make_integer_sequence<int, kFuncCount>());
     f->pfnCreateResource = CreateResource;
     f->pfnDestroyResource = DestroyResource;
     f->pfnLock = Lock;
