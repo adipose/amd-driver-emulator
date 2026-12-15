@@ -345,10 +345,17 @@ static NTSTATUS APIENTRY KmtEscape(D3DKMT_ESCAPE* a)
     UINT n = a->PrivateDriverDataSize;
     W7Log("kmt: Escape type %d flags %x size %u: %08lx %08lx %08lx %08lx %08lx %08lx", (int)a->Type, a->Flags.Value, n,
           n > 0 ? d[0] : 0, n > 4 ? d[1] : 0, n > 8 ? d[2] : 0, n > 12 ? d[3] : 0, n > 16 ? d[4] : 0, n > 20 ? d[5] : 0);
-    // W7RT_ESC_DUMP=<code>: log every dword of that escape's request (as sent) and reply (as answered).
-    char dump[16] = "";
-    bool dumpIt = d && n >= 20 && GetEnvironmentVariableA("W7RT_ESC_DUMP", dump, sizeof dump) &&
-                  strtoul(dump, nullptr, 16) == d[4];
+    // W7RT_ESC_DUMP=<code>[,<code>...]: log every dword of those escapes' requests (as sent) and replies (as
+    // answered).
+    char dump[256] = "";
+    bool dumpIt = false;
+    if (d && n >= 20 && GetEnvironmentVariableA("W7RT_ESC_DUMP", dump, sizeof dump))
+        for (char* p = dump; *p && !dumpIt; p += *p == ',') {
+            char* end;
+            dumpIt = strtoul(p, &end, 16) == d[4];
+            if (end == p) break;
+            p = end;
+        }
     if (dumpIt)
         for (UINT i = 0; i + 16 <= n; i += 16)
             W7Log("kmt:   request +%03x: %08lx %08lx %08lx %08lx", i, d[i / 4], d[i / 4 + 1], d[i / 4 + 2], d[i / 4 + 3]);
@@ -644,6 +651,24 @@ static HRESULT APIENTRY WrapGetCaps(HANDLE h, const D3DDDIARG_GETCAPS* c)
     HRESULT hr = g_realGetCaps(h, c);
     W7Log("kmt: driver GetCaps type %d size %u -> %08lx, first dword %08lx", (int)c->Type, c->DataSize,
           (unsigned long)hr, c->pData && c->DataSize >= 4 ? *(DWORD*)c->pData : 0);
+    if (c->Type == D3DDDICAPS_GETDECODEGUIDS && GetEnvironmentVariableA("W7RT_NV_VIDCAPS", nullptr, 0)) {
+        // NVIDIA 301.42: GetCaps (7ed500) takes its adapter from +0x1718 of the handle, and the decode caps are
+        // answered by an object at +0x548 of that adapter's first member; slots 0x10 and 0x18 of its vtable are the
+        // GUID count and list.
+        auto rva = [](const void* p) { return (unsigned long long)((const BYTE*)p - (const BYTE*)g_driver); };
+        const BYTE* adapter = *(const BYTE* const*)((const BYTE*)h + 0x1718);
+        const BYTE* inner = *(const BYTE* const*)adapter;
+        const BYTE* obj = *(const BYTE* const*)(inner + 0x548);
+        void* const* vt = *(void* const* const*)obj;
+        W7Log("kmt:   nv video caps object vtable rva %llx, count %llx, list %llx", rva(vt), rva(vt[2]), rva(vt[3]));
+    }
+    if (c->Type == D3DDDICAPS_GETDECODEGUIDS && c->pData) {
+        auto* g = (const GUID*)c->pData;
+        for (UINT i = 0; i < c->DataSize / sizeof(GUID); i++)
+            W7Log("kmt:   decode guid %08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x", g[i].Data1, g[i].Data2,
+                  g[i].Data3, g[i].Data4[0], g[i].Data4[1], g[i].Data4[2], g[i].Data4[3], g[i].Data4[4],
+                  g[i].Data4[5], g[i].Data4[6], g[i].Data4[7]);
+    }
     if (c->Type == D3DDDICAPS_GETFORMATDATA && c->pData) {
         static bool shown;
         if (!shown) {
@@ -736,6 +761,49 @@ static HRESULT APIENTRY WrapOpenResource(HANDLE h, D3DDDIARG_OPENRESOURCE* o)
     return hr;
 }
 
+// DXVA decoding, through the driver's decode device: creation and teardown are logged, frames counted, and the first
+// frame and every 100th logged with the number of execute calls so far.
+static decltype(D3DDDI_DEVICEFUNCS::pfnCreateDecodeDevice) g_realCreateDecode;
+static decltype(D3DDDI_DEVICEFUNCS::pfnDestroyDecodeDevice) g_realDestroyDecode;
+static decltype(D3DDDI_DEVICEFUNCS::pfnDecodeBeginFrame) g_realDecodeBegin;
+static decltype(D3DDDI_DEVICEFUNCS::pfnDecodeExecute) g_realDecodeExecute;
+static decltype(D3DDDI_DEVICEFUNCS::pfnDecodeEndFrame) g_realDecodeEnd;
+static volatile LONG g_decodeFrames, g_decodeExecutes;
+
+static HRESULT APIENTRY WrapCreateDecode(HANDLE h, D3DDDIARG_CREATEDECODEDEVICE* d)
+{
+    HRESULT hr = g_realCreateDecode(h, d);
+    const GUID& g = d->pGuid ? *d->pGuid : GUID{};
+    W7Log("kmt: driver CreateDecodeDevice %08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x %ux%u format %d -> "
+          "%08lx", g.Data1, g.Data2, g.Data3, g.Data4[0], g.Data4[1], g.Data4[2], g.Data4[3], g.Data4[4],
+          g.Data4[5], g.Data4[6], g.Data4[7], d->VideoDesc.SampleWidth, d->VideoDesc.SampleHeight,
+          (int)d->VideoDesc.Format, (unsigned long)hr);
+    if (g_driver)
+        W7Log("kmt:   CreateDecodeDevice at rva %llx, config %p",
+              (unsigned long long)((const BYTE*)g_realCreateDecode - (const BYTE*)g_driver), d->pConfig);
+    return hr;
+}
+static HRESULT APIENTRY WrapDestroyDecode(HANDLE h, HANDLE dec)
+{
+    W7Log("kmt: driver DestroyDecodeDevice, %ld frames and %ld executes so far", g_decodeFrames, g_decodeExecutes);
+    return DriverResult("DestroyDecodeDevice", g_realDestroyDecode(h, dec));
+}
+static HRESULT APIENTRY WrapDecodeBegin(HANDLE h, D3DDDIARG_DECODEBEGINFRAME* b)
+{
+    LONG n = InterlockedIncrement(&g_decodeFrames);
+    if (n == 1 || n % 100 == 0) W7Log("kmt: driver DecodeBeginFrame #%ld, %ld executes so far", n, g_decodeExecutes);
+    return DriverResult("DecodeBeginFrame", g_realDecodeBegin(h, b));
+}
+static HRESULT APIENTRY WrapDecodeExecute(HANDLE h, const D3DDDIARG_DECODEEXECUTE* e)
+{
+    InterlockedIncrement(&g_decodeExecutes);
+    return DriverResult("DecodeExecute", g_realDecodeExecute(h, e));
+}
+static HRESULT APIENTRY WrapDecodeEnd(HANDLE h, D3DDDIARG_DECODEENDFRAME* e)
+{
+    return DriverResult("DecodeEndFrame", g_realDecodeEnd(h, e));
+}
+
 static HRESULT APIENTRY WrapCreateDevice(HANDLE h, D3DDDIARG_CREATEDEVICE* c)
 {
     W7Log("kmt: driver CreateDevice interface %u version %u flags %08x", c->Interface, c->Version, c->Flags.Value);
@@ -755,6 +823,11 @@ static HRESULT APIENTRY WrapCreateDevice(HANDLE h, D3DDDIARG_CREATEDEVICE* c)
         wrap(f->pfnDrawIndexedPrimitive2, g_realDrawIndexed2, WrapDrawIndexed2);
         wrap(f->pfnBlt, g_realBlt, WrapBlt);
         wrap(f->pfnOpenResource, g_realOpenResource, WrapOpenResource);
+        wrap(f->pfnCreateDecodeDevice, g_realCreateDecode, WrapCreateDecode);
+        wrap(f->pfnDestroyDecodeDevice, g_realDestroyDecode, WrapDestroyDecode);
+        wrap(f->pfnDecodeBeginFrame, g_realDecodeBegin, WrapDecodeBegin);
+        wrap(f->pfnDecodeExecute, g_realDecodeExecute, WrapDecodeExecute);
+        wrap(f->pfnDecodeEndFrame, g_realDecodeEnd, WrapDecodeEnd);
         // Where they are in the driver, for w7host --bpmod <driver> --bp.
         static volatile LONG shown;
         if (g_driver && !InterlockedExchange(&shown, 1)) {
@@ -776,6 +849,9 @@ static HRESULT APIENTRY WrapOpenAdapter(D3DDDIARG_OPENADAPTER* a)
     if (SUCCEEDED(hr) && a->pAdapterFuncs && a->pAdapterFuncs->pfnGetCaps != WrapGetCaps) {
         g_realGetCaps = a->pAdapterFuncs->pfnGetCaps;
         a->pAdapterFuncs->pfnGetCaps = WrapGetCaps;
+        if (g_driver)
+            W7Log("kmt: driver GetCaps at rva %llx",
+                  (unsigned long long)((const BYTE*)g_realGetCaps - (const BYTE*)g_driver));
         g_realCreateDevice = a->pAdapterFuncs->pfnCreateDevice;
         a->pAdapterFuncs->pfnCreateDevice = WrapCreateDevice;
     }

@@ -33,7 +33,7 @@ if ($Target -eq 'win7rt') {
     # kernel reports.
     $clu = "cl /nologo /std:c++20 /EHsc /W3 /Zi /Od /MT /LD $inc /Fo`"$out\nu_`" /Fd`"$out\nu_`" /Fe`"$out\nullumd.dll`" `"$w7\nullumd.cpp`" /link /DEBUG /EXPORT:OpenAdapter user32.lib"
     # The host: loads the Win7 runtime, hooks its kernel thunks to the fake kernel, runs a device lifecycle.
-    $clh = "cl /nologo /std:c++20 /EHsc /W3 /Zi /Od /MT $inc /Fo`"$out\w7h\\`" /Fd`"$out\w7h\\`" /Fe`"$out\w7host.exe`" `"$w7\w7host.cpp`" `"$w7\kmtfake.cpp`" `"$w7\guardheap.cpp`" /link /DEBUG user32.lib gdi32.lib psapi.lib"
+    $clh = "cl /nologo /std:c++20 /EHsc /W3 /Zi /Od /MT $inc /Fo`"$out\w7h\\`" /Fd`"$out\w7h\\`" /Fe`"$out\w7host.exe`" `"$w7\w7host.cpp`" `"$w7\kmtfake.cpp`" `"$w7\guardheap.cpp`" /link /DEBUG user32.lib gdi32.lib psapi.lib ole32.lib"
     # The proxy d3d9.dll for a real application: build\w7shim\ holds it with d3d9w7.dll and nullumd.dll beside it,
     # ready to copy next to the exe.
     $cls = "cl /nologo /std:c++20 /EHsc /W3 /Zi /Od /MT /LD $inc /Fo`"$out\w7s\\`" /Fd`"$out\w7s\\`" /Fe`"$out\w7shim\d3d9.dll`" `"$w7\w7shim.cpp`" `"$w7\kmtfake.cpp`" `"$w7\guardheap.cpp`" /link /DEBUG /DEF:`"$w7\w7shim.def`" user32.lib gdi32.lib psapi.lib"

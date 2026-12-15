@@ -2,7 +2,7 @@
 // (kmtfake.cpp) and the null user-mode driver (nullumd.dll). Runs a device lifecycle shaped like a video renderer's:
 // create, textures and a render target, bind, draw, present, release while bound, reset, destroy.
 //
-//   w7host [--ex] [--evrcp] [--guard] [--adapter N] [--rounds N] [--dump-caps] [--dwm NAME]
+//   w7host [--ex] [--evrcp] [--guard] [--decode] [--adapter N] [--rounds N] [--dump-caps] [--dwm NAME]
 //          [--bpmod DLL] [--bp RVA[,RVA...] [--trace] [--watch OFF]] [runtime.dll] [umd.dll]
 //
 // --dwm NAME: be the stand-in for Windows 7's DWM instead of running the lifecycle. Processes with W7RT_DWM=NAME
@@ -18,6 +18,8 @@
 #define NOMINMAX
 #include <windows.h>
 #include <d3d9.h>
+#include <dxva2api.h>
+#include <initguid.h>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -176,6 +178,54 @@ static std::wstring Full(const wchar_t* p)
 
 #define CHECK(what, expr) do { HRESULT _hr = (expr); W7Log("%-34s hr=%08lx", what, (unsigned long)_hr); } while (0)
 
+// --decode: what LAV Video's DXVA2 native decoder does first, through Windows' own dxva2.dll as LAV goes: list the
+// decoder GUIDs, make NV12 decode surfaces, and create an H.264 VLD decoder for them.
+DEFINE_GUID(kH264VLD, 0x1b81be68, 0xa0c7, 0x11d3, 0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5);
+static void Decode(IDirect3DDevice9* dev)
+{
+    HMODULE dx = LoadLibraryW(L"dxva2.dll");
+    auto create = dx ? (HRESULT(WINAPI*)(IDirect3DDevice9*, REFIID, void**))GetProcAddress(dx, "DXVA2CreateVideoService")
+                     : nullptr;
+    IDirectXVideoDecoderService* svc = nullptr;
+    HRESULT hr = create ? create(dev, __uuidof(IDirectXVideoDecoderService), (void**)&svc) : E_NOINTERFACE;
+    W7Log("%-34s hr=%08lx", "DXVA2CreateVideoService", (unsigned long)hr);
+    if (!svc) return;
+    UINT n = 0;
+    GUID* guids = nullptr;
+    CHECK("GetDecoderDeviceGuids", svc->GetDecoderDeviceGuids(&n, &guids));
+    bool h264 = false;
+    for (UINT i = 0; i < n; i++) h264 |= !!IsEqualGUID(guids[i], kH264VLD);
+    W7Log("  %u decoder guids, H.264 VLD %s", n, h264 ? "offered" : "not offered");
+    CoTaskMemFree(guids);
+    const UINT w = 1280, h = 720, surfaces = 20;
+    DXVA2_VideoDesc desc = {};
+    desc.SampleWidth = w;
+    desc.SampleHeight = h;
+    desc.Format = (D3DFORMAT)MAKEFOURCC('N', 'V', '1', '2');
+    desc.SampleFormat.SampleFormat = DXVA2_SampleProgressiveFrame;
+    UINT nc = 0;
+    DXVA2_ConfigPictureDecode* configs = nullptr;
+    CHECK("GetDecoderConfigurations", svc->GetDecoderConfigurations(kH264VLD, &desc, nullptr, &nc, &configs));
+    IDirect3DSurface9* rts[surfaces] = {};
+    CHECK("CreateSurface NV12 x20", svc->CreateSurface(w, h, surfaces - 1, desc.Format, D3DPOOL_DEFAULT, 0,
+                                                       DXVA2_VideoDecoderRenderTarget, rts, nullptr));
+    IDirectXVideoDecoder* dec = nullptr;
+    if (nc && rts[0]) {
+        for (UINT i = 0; i < nc; i++)
+            W7Log("  config %u: bitstream raw %u, ConfigMinRenderTargetBuffCount %u", i, configs[i].ConfigBitstreamRaw,
+                  configs[i].ConfigMinRenderTargetBuffCount);
+        // LAV prefers ConfigBitstreamRaw 2 (short slice format).
+        UINT pick = 0;
+        for (UINT i = 0; i < nc; i++) if (configs[i].ConfigBitstreamRaw == 2) pick = i;
+        CHECK("CreateVideoDecoder H.264 VLD", svc->CreateVideoDecoder(kH264VLD, &desc, &configs[pick], rts, surfaces,
+                                                                      &dec));
+    }
+    if (dec) dec->Release();
+    for (IDirect3DSurface9* s : rts) if (s) s->Release();
+    CoTaskMemFree(configs);
+    svc->Release();
+}
+
 static void Round(IDirect3DDevice9* dev, int r)
 {
     IDirect3DTexture9 *video = nullptr, *rt = nullptr;
@@ -232,7 +282,7 @@ static void Round(IDirect3DDevice9* dev, int r)
 
 int wmain(int argc, wchar_t** argv)
 {
-    bool ex = false, dumpCaps = false, guard = false, evrcp = false, dwm = false;
+    bool ex = false, dumpCaps = false, guard = false, evrcp = false, dwm = false, decode = false;
     const wchar_t* bpmod = nullptr; // --bpmod DLL: the --bp RVAs are in this module (loaded here first), not the runtime
     UINT adapter = 0;
     int rounds = 3;
@@ -248,6 +298,7 @@ int wmain(int argc, wchar_t** argv)
         else if (!wcscmp(argv[i], L"--watch") && i + 1 < argc) g_watchOff = wcstoull(argv[++i], nullptr, 16);
         else if (!wcscmp(argv[i], L"--evrcp")) evrcp = ex = true;
         else if (!wcscmp(argv[i], L"--stretchrect")) g_stretchRect = true;
+        else if (!wcscmp(argv[i], L"--decode")) decode = true;
         else if (!wcscmp(argv[i], L"--dwm") && i + 1 < argc) {
             dwm = ex = true;
             SetEnvironmentVariableW(L"W7RT_DWM", argv[++i]); // before KmtInstall, which maps the shared records
@@ -372,6 +423,7 @@ int wmain(int argc, wchar_t** argv)
         CHECK("CreateDevice", d3d->CreateDevice(adapter, D3DDEVTYPE_HAL, w, flags, &pp, &dev));
     }
     if (dev && dwm) return KmtDwmServe((IDirect3DDevice9Ex*)dev); // until the process is ended
+    if (dev && decode) Decode(dev);
     if (dev) {
         for (int r = 0; r < rounds; r++) Round(dev, r);
         CHECK("Reset", dev->Reset(&pp));

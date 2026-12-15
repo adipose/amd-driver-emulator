@@ -228,9 +228,36 @@ heap.
     --bpmod DLL         load DLL first and make the --bp RVAs relative to it instead of the runtime
     --watch OFF         at the first hit of the first --bp, put a 4-byte write watch on rdi+OFF; every write
                         to it is logged with the writer and its caller
+    --decode            create an H.264 VLD decoder on 20 NV12 surfaces through dxva2.dll before the rounds,
+                        as LAV Video does (see "DXVA2 decoding")
+
+`W7RT_ESC_DUMP` takes a comma list of escape codes now, to dump several in one run.
 
 Each `--bp` hit also logs the vtable at `rcx` and `rdi` and the return addresses on the stack, and `--trace` logs
 where `E_FAIL`, a `D3DERR_*` or an NTSTATUS error first appears in eax.
+
+### DXVA2 decoding
+
+The same driver decodes H.264 through DXVA2, in `w7host --decode` and under the player with LAV Video on
+DXVA2 native. That needs two more things, neither of them in the set above:
+
+| Where | Value | Why |
+|---|---|---|
+| record +0x50 | 0x44100 | the video engine's codec classes. `8ac3c0` turns on MPEG-2, VC-1 and H.264 VLD (engine bits 8 to 10) only when +0x50 has a bit in each of 0x1f00, 0x3c000 and 0x1c0000. Without it the driver offers one GUID, `9e5a0dca-...`, a private mode no decoder asks for, and LAV decodes in software |
+| engine list | `30=1,34=d,38=7,3c=8,40=9,70=5` | dword n at +0x30 is node n's engine type (`8a89a0` fills the device's map from it). Decoding needs types 7, 8 and 9, the video engines (`8ab400`), each on a context of its own. Without them `CreateDecodeDevice` fails `E_OUTOFMEMORY` |
+
+The table the GUID list comes from is at rva a26fa0: 20 entries of a GUID list, a count and the flag that turns
+it on. `GetCaps` types 14 and 15 reach it through the object at +0x548 of the adapter (count at vtable slot 0x10,
+list at 0x18); `W7RT_NV_VIDCAPS=1` logs that vtable.
+
+The fake kernel logs the decode device: `kmt: driver CreateDecodeDevice <guid> <w>x<h> format <fourcc> -> hr`,
+`DecodeBeginFrame #1` and every 100th, and `DestroyDecodeDevice` with the frames and executes it saw, and logs
+the decode GUIDs the driver offers. Escapes 0x01000042 and 0x01000043 around a decoder are start and stop
+notices (counted as HD from 1280 wide); 0x0600000a is a poll. None needs an answer.
+
+Under the player, 30 seconds of 720p H.264 runs about 350 frames through the driver's decoder, and EVR-CP or
+MPCVR presents its surfaces. As with drawing, the work is submitted and never executed, so the surfaces hold
+nothing, but the driver's decode path, its surfaces and the renderer's use of them all run.
 
 ## Reading the runtime
 
