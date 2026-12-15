@@ -145,15 +145,21 @@ using ScPresentFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3DSwapChain9*, const RECT
 static DevPresentFn g_realDevPresent;
 static DevPresentExFn g_realDevPresentEx;
 static ScPresentFn g_realScPresent;
-static volatile LONG g_appPresents, g_appPresentFailures;
+static volatile LONG g_appPresents, g_appPresentFailures, g_appModeChanged, g_appOccluded;
 
+// S_PRESENT_MODE_CHANGED is counted among the presents that were not S_OK, and separately as well: it is what a
+// staged display mode change (W7RT_MODECHANGE) is expected to produce until the application resets. So is
+// S_PRESENT_OCCLUDED, which a fullscreen device gets while the display is taken away (W7RT_OCCLUDE).
 static HRESULT CountPresent(const char* how, HRESULT hr)
 {
     LONG n = InterlockedIncrement(&g_appPresents);
+    if (hr == S_PRESENT_MODE_CHANGED) InterlockedIncrement(&g_appModeChanged);
+    if (hr == S_PRESENT_OCCLUDED) InterlockedIncrement(&g_appOccluded);
     if (hr != S_OK && InterlockedIncrement(&g_appPresentFailures) <= 10)
         W7Log("w7shim: %s #%ld -> %08lx", how, n, (unsigned long)hr);
     else if (n == 1 || n % 100 == 0)
-        W7Log("w7shim: %s #%ld -> %08lx (%ld not S_OK so far)", how, n, (unsigned long)hr, g_appPresentFailures);
+        W7Log("w7shim: %s #%ld -> %08lx (%ld not S_OK so far, %ld of them S_PRESENT_MODE_CHANGED, %ld S_PRESENT_OCCLUDED)",
+              how, n, (unsigned long)hr, g_appPresentFailures, g_appModeChanged, g_appOccluded);
     return hr;
 }
 static HRESULT STDMETHODCALLTYPE WrapDevPresent(IDirect3DDevice9* d, const RECT* s, const RECT* t, HWND w,
@@ -366,6 +372,8 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID)
         InstallLoadHooks();
     } else if (reason == DLL_PROCESS_DETACH) {
         GuardHeapReport();
+        W7Log("w7shim: %ld application presents, %ld not S_OK, %ld of them S_PRESENT_MODE_CHANGED, %ld S_PRESENT_OCCLUDED",
+              g_appPresents, g_appPresentFailures, g_appModeChanged, g_appOccluded);
         W7Log("w7shim: process detach");
     }
     return TRUE;

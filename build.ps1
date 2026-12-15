@@ -37,8 +37,10 @@ if ($Target -eq 'win7rt') {
     # The proxy d3d9.dll for a real application: build\w7shim\ holds it with d3d9w7.dll and nullumd.dll beside it,
     # ready to copy next to the exe.
     $cls = "cl /nologo /std:c++20 /EHsc /W3 /Zi /Od /MT /LD $inc /Fo`"$out\w7s\\`" /Fd`"$out\w7s\\`" /Fe`"$out\w7shim\d3d9.dll`" `"$w7\w7shim.cpp`" `"$w7\kmtfake.cpp`" `"$w7\guardheap.cpp`" /link /DEBUG /DEF:`"$w7\w7shim.def`" user32.lib gdi32.lib psapi.lib"
+    # Runs a program on a desktop of its own, for fullscreen runs that would otherwise cover the shared desktop.
+    $cld = "cl /nologo /std:c++20 /EHsc /W3 /Zi /Od /MT /Fo`"$out\w7d_`" /Fd`"$out\w7d_`" /Fe`"$out\w7desk.exe`" `"$w7\w7desk.cpp`" /link /DEBUG user32.lib"
     foreach ($d in 'w7h', 'w7s', 'w7shim') { if (-not (Test-Path "$out\$d")) { New-Item -ItemType Directory "$out\$d" | Out-Null } }
-    cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && $clp && $clu && $clh && $cls"
+    cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && $clp && $clu && $clh && $cls && $cld"
     if ($LASTEXITCODE) { throw "build failed ($LASTEXITCODE)" }
     Copy-Item "$out\nullumd.dll" "$out\w7shim\" -Force
     Copy-Item "$root\drivers\d3d9w7.dll" "$out\w7shim\" -Force

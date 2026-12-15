@@ -282,7 +282,7 @@ static void Round(IDirect3DDevice9* dev, int r)
 
 int wmain(int argc, wchar_t** argv)
 {
-    bool ex = false, dumpCaps = false, guard = false, evrcp = false, dwm = false, decode = false;
+    bool ex = false, dumpCaps = false, guard = false, evrcp = false, dwm = false, decode = false, fullscreen = false;
     const wchar_t* bpmod = nullptr; // --bpmod DLL: the --bp RVAs are in this module (loaded here first), not the runtime
     UINT adapter = 0;
     int rounds = 3;
@@ -299,6 +299,7 @@ int wmain(int argc, wchar_t** argv)
         else if (!wcscmp(argv[i], L"--evrcp")) evrcp = ex = true;
         else if (!wcscmp(argv[i], L"--stretchrect")) g_stretchRect = true;
         else if (!wcscmp(argv[i], L"--decode")) decode = true;
+        else if (!wcscmp(argv[i], L"--fullscreen")) fullscreen = ex = true;
         else if (!wcscmp(argv[i], L"--dwm") && i + 1 < argc) {
             dwm = ex = true;
             SetEnvironmentVariableW(L"W7RT_DWM", argv[++i]); // before KmtInstall, which maps the shared records
@@ -411,9 +412,31 @@ int wmain(int argc, wchar_t** argv)
         UpdateWindow(w);
         g_evrcpPresent = true;
     }
+    D3DDISPLAYMODEEX fsMode = {sizeof(fsMode)};
+    if (fullscreen) {
+        // --fullscreen: an exclusive fullscreen device in the current mode, as EVR-CP's D3D fullscreen makes one.
+        // Run it on a desktop of its own (README.md, "Fullscreen") or its window covers the monitor.
+        D3DDISPLAYROTATION rot = D3DDISPLAYROTATION_IDENTITY;
+        CHECK("GetAdapterDisplayModeEx", d3dex->GetAdapterDisplayModeEx(adapter, &fsMode, &rot));
+        W7Log("  fullscreen mode %ux%u %uHz fmt %d", fsMode.Width, fsMode.Height, fsMode.RefreshRate, (int)fsMode.Format);
+        DestroyWindow(w);
+        w = CreateWindowExW(0, L"STATIC", L"w7host fullscreen", WS_POPUP | WS_VISIBLE, 0, 0, fsMode.Width,
+                            fsMode.Height, nullptr, nullptr, nullptr, nullptr);
+        pp.Windowed = FALSE;
+        pp.hDeviceWindow = w;
+        pp.BackBufferWidth = fsMode.Width;
+        pp.BackBufferHeight = fsMode.Height;
+        pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+        pp.BackBufferCount = 1;
+        pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+        pp.FullScreen_RefreshRateInHz = fsMode.RefreshRate;
+        pp.PresentationInterval = D3DPRESENT_INTERVAL_ONE;
+        g_evrcpPresent = true; // PresentEx
+    }
     if (ex) {
         IDirect3DDevice9Ex* dx = nullptr;
-        CHECK("CreateDeviceEx", d3dex->CreateDeviceEx(adapter, D3DDEVTYPE_HAL, w, flags, &pp, nullptr, &dx));
+        CHECK("CreateDeviceEx", d3dex->CreateDeviceEx(adapter, D3DDEVTYPE_HAL, w, flags, &pp,
+                                                      fullscreen ? &fsMode : nullptr, &dx));
         dev = dx;
         if (dx) // for --bp: where the runtime's Present (slot 17) and PresentEx (slot 121) are
             W7Log("  device Present at runtime rva %llx, PresentEx at %llx",

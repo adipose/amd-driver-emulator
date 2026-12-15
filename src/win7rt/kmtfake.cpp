@@ -597,8 +597,14 @@ static void* StubFor(const char* name)
     return g_stubFn[g_stubCount++];
 }
 
+static NTSTATUS APIENTRY KmtPresent(void*);        // W7RT_OCCLUDE, see Occluded
+static NTSTATUS APIENTRY KmtCheckOcclusion(void*);
+static void OccludeAt(LONG present);
+
 struct Fake { const char* name; void* fn; };
 static const Fake g_fakes[] = {
+    {"D3DKMTPresent", (void*)KmtPresent},
+    {"D3DKMTCheckOcclusion", (void*)KmtCheckOcclusion},
     {"D3DKMTOpenAdapterFromHdc", (void*)OpenAdapterFromHdc},
     {"D3DKMTOpenAdapterFromDeviceName", (void*)OpenAdapterFromDeviceName},
     {"D3DKMTCloseAdapter", (void*)CloseAdapter},
@@ -704,10 +710,16 @@ static decltype(D3DDDI_DEVICEFUNCS::pfnDrawPrimitive2) g_realDraw2;
 static decltype(D3DDDI_DEVICEFUNCS::pfnDrawIndexedPrimitive2) g_realDrawIndexed2;
 static decltype(D3DDDI_DEVICEFUNCS::pfnBlt) g_realBlt;
 
+static bool ModeChangeAt(LONG present); // W7RT_MODECHANGE, see DisplayUniqueness
+extern volatile LONG g_modeChanges;
+
 static HRESULT APIENTRY WrapPresent(HANDLE h, const D3DDDIARG_PRESENT* p)
 {
     LONG n = InterlockedIncrement(&g_presents);
     if (n == 1 || n % 100 == 0) W7Log("kmt: driver Present #%ld, %ld draws and %ld blts so far", n, g_draws, g_blts);
+    if (ModeChangeAt(n))
+        W7Log("kmt: display mode change #%ld staged at driver present #%ld", InterlockedIncrement(&g_modeChanges), n);
+    OccludeAt(n);
     return g_realPresent(h, p);
 }
 // A failing driver call is logged, the first ten of each kind: the runtime only turns it into E_FAIL.
@@ -926,11 +938,26 @@ static HRESULT WINAPI WindowSurfaceUpdated(HWND w, UINT64 update, DWORD flags, v
     return S_OK;
 }
 
+// #129 and #130: the runtime's exclusive mode handshake with the DWM (#130 is called by DXReleaseExclusiveModeMutex
+// when a fullscreen device gives the display back). This host's dwmapi has other functions at those ordinals: #130
+// forwarded there wrote through a wild pointer at fullscreen teardown. Answered here instead, as a Windows 7 desktop
+// would: composition off without a stand-in DWM, S_OK with one.
+template <WORD Ord>
+static HRESULT WINAPI DwmExclusive(ULONG_PTR a, ULONG_PTR b, ULONG_PTR c, ULONG_PTR d)
+{
+    static volatile LONG calls;
+    HRESULT hr = DwmOn() ? S_OK : 0x80263001; // DWM_E_COMPOSITIONDISABLED
+    if (InterlockedIncrement(&calls) <= 3)
+        W7Log("kmt: dwmapi #%u (%p, %p, %p, %p) answered %08lx (exclusive mode), called from %p", Ord, (void*)a,
+              (void*)b, (void*)c, (void*)d, (unsigned long)hr, _ReturnAddress());
+    return hr;
+}
+
 // The runtime's other dwmapi ordinals go on to the host's dwmapi, logged the first few times each, so a run shows
 // whether a path calls them.
 using AnyFn = ULONG_PTR(WINAPI*)(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR);
 static AnyFn g_dwmReal[4];
-static const WORD kDwmLogged[4] = {125, 126, 129, 130};
+static const WORD kDwmLogged[4] = {125, 126, 0, 0}; // 129 and 130 are answered by DwmExclusive
 template <int I>
 static ULONG_PTR WINAPI DwmLogged(ULONG_PTR a, ULONG_PTR b, ULONG_PTR c, ULONG_PTR d, ULONG_PTR e, ULONG_PTR f,
                                   ULONG_PTR g, ULONG_PTR h)
@@ -1038,6 +1065,85 @@ int KmtInstall(HMODULE target, const wchar_t* umdPath)
 
 // runtime: the patched Win7 d3d9 (also its SfmDx slot and its LoadLibrary calls); otherwise a user-mode driver,
 // which gets only the kernel thunks.
+// A display mode change, staged: the runtime notices one when GdiEntry13 (DdQueryDisplaySettingsUniqueness) stops
+// returning what it did when the device was made. A non-Ex device is then lost, and an Ex device's PresentEx
+// returns S_PRESENT_MODE_CHANGED. W7RT_MODECHANGE=<n>[,<n>...] stages one at each of those driver presents (see
+// WrapPresent), by adding the number staged so far to the real value; the real display is never touched.
+static ULONG(WINAPI* g_realUniqueness)();
+volatile LONG g_modeChanges;
+static ULONG WINAPI DisplayUniqueness()
+{
+    return (g_realUniqueness ? g_realUniqueness() : 0) + (ULONG)g_modeChanges;
+}
+// The display taken away, staged: a fullscreen device that loses the display (Alt+Tab, another program going
+// fullscreen, a secure desktop) is told so by the kernel answering STATUS_GRAPHICS_PRESENT_OCCLUDED from Present and
+// CheckOcclusion. The runtime makes that S_PRESENT_OCCLUDED for an Ex device and D3DERR_DEVICELOST for a non-Ex one.
+// W7RT_OCCLUDE=<n>:<ms>[:m][,...] starts one at driver present n (see WrapPresent) lasting ms milliseconds, timed
+// rather than counted because an occluded program may stop presenting. With :m the display comes back in another
+// mode, as after a program that changed it: the first kernel Present after the window answers
+// STATUS_GRAPHICS_PRESENT_MODE_CHANGED, which the runtime's DdFlipLH makes S_PRESENT_MODE_CHANGED.
+static volatile ULONGLONG g_occludedUntil;
+static volatile LONG g_occlusions, g_modeChangeOnReturn;
+static bool Occluded() { return GetTickCount64() < g_occludedUntil; }
+static void OccludeAt(LONG present)
+{
+    char spec[256];
+    if (!GetEnvironmentVariableA("W7RT_OCCLUDE", spec, sizeof spec)) return;
+    for (char* p = spec; *p;) {
+        char* end;
+        long n = strtol(p, &end, 10);
+        if (end == p || *end != ':') break;
+        long ms = strtol(end + 1, &end, 10);
+        bool modeChange = end[0] == ':' && end[1] == 'm';
+        if (modeChange) end += 2;
+        if (n == present) {
+            g_occludedUntil = GetTickCount64() + ms;
+            g_modeChangeOnReturn = modeChange;
+            W7Log("kmt: display taken away #%ld at driver present #%ld, for %ld ms%s", InterlockedIncrement(&g_occlusions),
+                  present, ms, modeChange ? ", back in another mode" : "");
+        }
+        p = *end == ',' ? end + 1 : end;
+    }
+}
+static NTSTATUS APIENTRY KmtPresent(void*)
+{
+    static volatile LONG calls, occluded;
+    LONG n = InterlockedIncrement(&calls);
+    if (n == 1) W7Log("kmt: D3DKMTPresent #1");
+    if (!Occluded()) {
+        if (!InterlockedExchange(&g_modeChangeOnReturn, 0)) return 0;
+        W7Log("kmt: D3DKMTPresent #%ld answered STATUS_GRAPHICS_PRESENT_MODE_CHANGED (display back)", n);
+        return (NTSTATUS)0xC01E0005;
+    }
+    if (InterlockedIncrement(&occluded) % 50 == 1)
+        W7Log("kmt: D3DKMTPresent #%ld answered STATUS_GRAPHICS_PRESENT_OCCLUDED (%ld so far)", n, occluded);
+    return (NTSTATUS)0xC01E0006;
+}
+static NTSTATUS APIENTRY KmtCheckOcclusion(void*)
+{
+    static volatile LONG calls, occluded;
+    LONG n = InterlockedIncrement(&calls);
+    if (n == 1) W7Log("kmt: D3DKMTCheckOcclusion #1");
+    if (!Occluded()) return 0;
+    if (InterlockedIncrement(&occluded) % 50 == 1)
+        W7Log("kmt: D3DKMTCheckOcclusion #%ld answered STATUS_GRAPHICS_PRESENT_OCCLUDED (%ld so far)", n, occluded);
+    return (NTSTATUS)0xC01E0006;
+}
+
+static bool ModeChangeAt(LONG present)
+{
+    char spec[256];
+    if (!GetEnvironmentVariableA("W7RT_MODECHANGE", spec, sizeof spec)) return false;
+    for (char* p = spec; *p;) {
+        char* end;
+        long n = strtol(p, &end, 10);
+        if (end == p) break;
+        if (n == present) return true;
+        p = *end == ',' ? end + 1 : end;
+    }
+    return false;
+}
+
 static int PatchModule(HMODULE target, bool runtime)
 {
     auto* base = (BYTE*)target;
@@ -1059,6 +1165,8 @@ static int PatchModule(HMODULE target, bool runtime)
                            : ord == 128      ? (void*)DesktopComposited
                            : ord == 100      ? (void*)WindowSharedSurface
                            : ord == 101      ? (void*)WindowSurfaceUpdated
+                           : ord == 129      ? (void*)DwmExclusive<129>
+                           : ord == 130      ? (void*)DwmExclusive<130>
                                              : nullptr;
                 for (int k = 0; runtime && dwm && !to && k < 4; k++)
                     if (ord == kDwmLogged[k]) {
@@ -1077,6 +1185,10 @@ static int PatchModule(HMODULE target, bool runtime)
             void* to = nullptr;
             if (gdi && !strncmp(fn, "D3DKMT", 6) && !KeepReal(fn)) to = Replacement(fn);
             else if (runtime && user && !strcmp(fn, "GetSysColor")) to = (void*)SfmDxStub;
+            else if (runtime && gdi && !strcmp(fn, "GdiEntry13")) {
+                g_realUniqueness = (ULONG(WINAPI*)())slots->u1.Function;
+                to = (void*)DisplayUniqueness;
+            }
             else if (kern && !strcmp(fn, "GetProcAddress")) to = (void*)HookedGetProcAddress;
             else if (runtime && kern && !strcmp(fn, "LoadLibraryW")) to = (void*)HookLoadLibraryW;
             else if (runtime && kern && !strcmp(fn, "LoadLibraryExW")) to = (void*)HookLoadLibraryExW;

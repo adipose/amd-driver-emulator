@@ -35,10 +35,39 @@ static D3DCAPS9 g_caps;
 static std::vector<FORMATOP> g_formats;
 static bool g_capsReady;
 
+static void CopySystemCaps();
+
+// On a desktop that is not the input desktop (w7desk's), the system D3D9 reports a HAL with no caps at all: no
+// shaders and no hardware vertex processing, so the runtime refuses D3DCREATE_HARDWARE_VERTEXPROCESSING. The copy is
+// then made again from a thread attached to the user's desktop. That thread only asks for caps and makes no window.
+static DWORD WINAPI CopyCapsOnDefaultDesktop(void* desk)
+{
+    if (!SetThreadDesktop((HDESK)desk)) {
+        W7Log("nullumd: SetThreadDesktop(Default) failed: %lu", GetLastError());
+        return 1;
+    }
+    CopySystemCaps();
+    return 0;
+}
+
 static void BuildCaps()
 {
     if (g_capsReady) return;
     g_capsReady = true;
+    CopySystemCaps();
+    if (g_caps.VertexShaderVersion) return;
+    HDESK desk = OpenDesktopW(L"Default", 0, FALSE, GENERIC_READ | DESKTOP_CREATEWINDOW);
+    if (!desk) { W7Log("nullumd: no caps here and OpenDesktop(Default) failed: %lu", GetLastError()); return; }
+    W7Log("nullumd: no caps on this desktop, copying them from the Default desktop");
+    g_caps = {};
+    g_formats.clear();
+    HANDLE t = CreateThread(nullptr, 0, CopyCapsOnDefaultDesktop, desk, 0, nullptr);
+    if (t) { WaitForSingleObject(t, INFINITE); CloseHandle(t); }
+    CloseDesktop(desk);
+}
+
+static void CopySystemCaps()
+{
     char sys[MAX_PATH];
     GetSystemDirectoryA(sys, MAX_PATH);
     strcat_s(sys, "\\d3d9.dll");

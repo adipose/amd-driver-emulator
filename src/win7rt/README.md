@@ -197,6 +197,7 @@ runtime, and describes its adapter in two places the fake kernel has to fill in:
 
   | Offset | Value | What it is |
   |---|---|---|
+  | 0x4c | 0x400000 | engine class mask, copied (with the next seven dwords) to +0x184 of the device's context by `8b05c0`. `8247a7` gives the context a 2D engine object at +0x3820 only for a bit in 0x40c00000, and others for 0x70000000 and 0x300000. The `Blt` at `6e88d6` uses the +0x3820 one for an exclusive fullscreen flip chain whether it was made or not: with 0 the player in D3D fullscreen writes through null at `+0x9db0ed` on its first frames. Which of the bits a GT 240 has is not known; 0x400000 is one of the three |
   | 0x54 | 0x40 | GPU family mask: 0x7c Tesla, 0x380 Fermi, 0x1c00 Kepler. With none, `OpenAdapter` fails `E_OUTOFMEMORY` |
   | 0x74, 0x78 | 0x2000 | max texture width and height; without them `GetDeviceCaps` fails |
   | 0x84 | 0x800 | copied to the chip info; set with the texture sizes |
@@ -210,7 +211,7 @@ runtime, and describes its adapter in two places the fake kernel has to fill in:
 
 The working set, for w7host:
 
-    $env:W7RT_UMDPRIV = '54=40,74=2000,78=2000,84=800,4b4=1002,ee4=s:\REGISTRY\MACHINE\SYSTEM\CurrentControlSet\Control\Video\{4257w7rt-0000-0000-0000-000000000000}\0000'
+    $env:W7RT_UMDPRIV = '4c=400000,54=40,74=2000,78=2000,84=800,4b4=1002,ee4=s:\REGISTRY\MACHINE\SYSTEM\CurrentControlSet\Control\Video\{4257w7rt-0000-0000-0000-000000000000}\0000'
     $env:W7RT_ESC_0100000F = '30=1,34=d,70=2'
     build\w7host.exe --evrcp --guard --rounds 5 drivers\d3d9w7.dll C:\dev\mpc-hc-issue4257\drivers\nvidia-301.42\nvd3dumx.dll
 
@@ -230,8 +231,14 @@ heap.
                         to it is logged with the writer and its caller
     --decode            create an H.264 VLD decoder on 20 NV12 surfaces through dxva2.dll before the rounds,
                         as LAV Video does (see "DXVA2 decoding")
+    --fullscreen        an exclusive fullscreen Ex device in the current mode; run it under w7desk (see
+                        "Fullscreen on a desktop of its own")
 
 `W7RT_ESC_DUMP` takes a comma list of escape codes now, to dump several in one run.
+
+`W7RT_CRASH_PEEK=<rva>:<reg>[/<off>...][,...]` has the exception logger read memory while it unwinds a crash: at
+the frame whose return address is module+rva, from that frame's register (one of those an unwind restores), a
+pointer at each `/off` but the last, then 8 qwords. `6e92a4:rsi/8/180` is how the null 2D engine above was read.
 
 Each `--bp` hit also logs the vtable at `rcx` and `rdi` and the return addresses on the stack, and `--trace` logs
 where `E_FAIL`, a `D3DERR_*` or an NTSTATUS error first appears in eax.
@@ -258,6 +265,57 @@ notices (counted as HD from 1280 wide); 0x0600000a is a poll. None needs an answ
 Under the player, 30 seconds of 720p H.264 runs about 350 frames through the driver's decoder, and EVR-CP or
 MPCVR presents its surfaces. As with drawing, the work is submitted and never executed, so the surfaces hold
 nothing, but the driver's decode path, its surfaces and the renderer's use of them all run.
+
+## Losing the device
+
+Two ways to take the display from under an application, both staged by driver present number and neither touching
+the real display.
+
+**A display mode change, windowed** (`W7RT_MODECHANGE=<n>[,<n>...]`). The runtime notices one when GdiEntry13
+(DdQueryDisplaySettingsUniqueness) stops returning what it did when the device was made; the fake kernel adds the
+number staged so far to the real value. A non-Ex device is then lost, and an Ex device's `PresentEx` returns
+`S_PRESENT_MODE_CHANGED` until the application resets. EVR-CP resets and makes a new device after one such present
+(`DX9AllocatorPresenter.cpp`, Paint). MPC Video Renderer 0.11.2 in D3D9 mode never resets: every later present
+returns `S_PRESENT_MODE_CHANGED` and it carries on.
+
+**The display taken away, fullscreen** (`W7RT_OCCLUDE=<n>:<ms>[:m][,...]`). What Alt+Tab or another program going
+fullscreen does to an exclusive device: for ms milliseconds from driver present n, `D3DKMTPresent` and
+`D3DKMTCheckOcclusion` answer `STATUS_GRAPHICS_PRESENT_OCCLUDED`, which the runtime's `DdFlipLH` makes
+`S_PRESENT_OCCLUDED`. With `:m` the display comes back in another mode: the first `D3DKMTPresent` after answers
+`STATUS_GRAPHICS_PRESENT_MODE_CHANGED`. The runtime then sets the fullscreen mode again itself
+(`D3D9SetDisplayModeLH`, from `DdFlipLH`) and, when that works, clears the status, so the application sees S_OK
+and never resets. Only a driver that calls back into the kernel to present sees any of this: NVIDIA's does, the
+null driver does not.
+
+Under the player, EVR-CP in D3D fullscreen on NVIDIA's driver gets about 25 `S_PRESENT_OCCLUDED` over two seconds,
+then S_OK again. MPC Video Renderer in exclusive fullscreen gets S_OK throughout, though the kernel answers its
+flips occluded too; `DdFlipLH` skips the stored status when bit 0x10 of +0xb0 is set, and what sets it for
+MPCVR was not looked into.
+
+### Fullscreen on a desktop of its own
+
+An exclusive fullscreen window covers the monitor, which on a desktop other people are using is not acceptable.
+`w7desk` runs a program on a new desktop in the same window station and returns its exit code:
+
+    build\w7desk.exe [--desktop NAME] [--timeout SECONDS] [--dir DIR] -- program [arguments...]
+
+The fake kernel needs no real display, so nothing changes there except that a window can never be the foreground
+one. Two things had to be fixed for it:
+
+- On a desktop that is not the input desktop, the system D3D9 reports a HAL with no caps at all, which the null
+  driver copied: no shaders, no hardware vertex processing, and the runtime refused
+  `D3DCREATE_HARDWARE_VERTEXPROCESSING` (`ValidateCreateDevice`, "Device cannot perform hardware processing"). The
+  null driver now takes the copy from a thread attached to the Default desktop when the first one comes back empty.
+- dwmapi ordinals 129 and 130 are the runtime's exclusive mode handshake with the DWM (#130 is called by
+  `DXReleaseExclusiveModeMutex` when a fullscreen device gives the display back). This host's dwmapi has other
+  functions there, and #130 forwarded to it wrote through a wild pointer at fullscreen teardown. The fake kernel
+  answers both now, as Windows 7 would: composition off without a stand-in DWM.
+
+`w7host --fullscreen` makes an exclusive device in the current mode, as EVR-CP's D3D fullscreen does. Under the
+player, `Run-W7Shim.ps1 -D3DFullscreen` starts it with `/d3dfs /fullscreen` through `w7desk`, and for MPCVR also
+answers its `ExclusiveFullscreen` read with 1. A run in exclusive mode shows the runtime taking the display
+(`D3DKMTSetVidPnSourceOwner`), EVR-CP's device with `windowed 0` at the monitor's size, and MPCVR's switch through
+`ResetEx` (the null driver logs the runtime's `pfnSetDisplayMode`).
 
 ## Reading the runtime
 
