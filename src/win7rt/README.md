@@ -130,6 +130,52 @@ MPCVR draws nothing through NVIDIA's draw entry points, where it drew 724 times 
 presumably takes another path when the driver offers one (DXVA2 video processing, say), which is not counted. The
 NVIDIA runs present about half as many frames as the null driver's, which is not looked into either.
 
+### A composited desktop: the stand-in DWM
+
+Most Windows 7 users ran with Aero on, so their windowed presents went into the DWM's redirection surface, the
+path the answers above turn off. `w7host --dwm NAME` stands in for the DWM. It is a second process on the same
+runtime and driver, which makes a shared A8R8G8B8 render target per window on request. A process started with
+`W7RT_DWM=NAME` then sees a composited desktop:
+
+1. #100 asks the stand-in for a surface the size of the whole window, frame included, and hands back its global
+   share handle with `DXGI_FORMAT_B8G8R8A8_UNORM`. The runtime blts the client area into it at the client's offset,
+   so a client-sized surface is too small.
+2. The runtime opens it with `D3DKMTQueryResourceInfo` and `D3DKMTOpenResource`. The fake kernel answers both from
+   the records it keeps of every resource created shared (`Flags.CreateShared`): the runtime's private data, the
+   driver's resource data and each allocation's driver data. With `W7RT_DWM` set, those records are in a section
+   both processes map, `Local\w7rt-dwm-NAME`. Otherwise they are private to the process.
+3. The driver's `OpenResource` runs on that data, the runtime blts each frame into the surface with the driver's
+   `Blt` (not its `Present`), and #101 reports the update, which the stand-in ignores. #128 says composited.
+
+The surface is made by the driver that will open it, so its driver data is in that driver's own format. On real
+Windows 7, the DWM made it with the same vendor's D3D10 driver. Running the stand-in out of process keeps its
+objects out of the player's heap, as the real DWM's were. `Run-W7Shim.ps1 -Dwm` starts it.
+
+The null driver gives a shared resource to the kernel through `pfnAllocateCb` with a 16-byte description, and
+rebuilds it from that in `OpenResource`. The memory itself is not shared. On it, the composited path runs whole:
+
+| Renderer | Driver | Exit | Presents (failed) | Driver blts | Guarded blocks | Touched after free |
+|---|---|---|---|---|---|---|
+| EVR-CP | null | 0 | 300+ (0) | 679 | 36623 | none |
+| MPCVR on D3D9 | null | 0 | 300+ (0) | 361 | 30975 | none |
+
+NVIDIA's driver does not get through it yet. It creates the shared surface, and the player's runtime opens it.
+But its `Blt` into the surface fails with `E_FAIL`, and so does the stand-in's own blt into a surface it made
+shared. The runtime still returns `S_OK` from `PresentEx`, then fails the next draw ("User mode driver failed
+DrawPrimitive call"). An ordinary `StretchRect` (w7host `--stretchrect`) goes through the same `Blt` and succeeds.
+
+The failure is in the driver's choice of a blit engine (`nvd3dumx+0x6d72b0`, called from its `Blt` at
+`+0x7f33fc`). Every candidate refuses. The first one needs the destination's descriptor (`[desc+0x68]`) to have a
+dword above 1 at +0x18. The present blt has one, and the shared surface does not. That is probably the memory the
+surface was placed in, which for a shared surface may come from the kernel-mode driver. Not worked out yet.
+
+Diagnostics added for this:
+- `W7RT_SHARE_DUMP=1` logs every shared record's data.
+- `W7RT_ESC_DUMP=<code>` logs one escape's whole request.
+- `W7RT_DWM_SELFBLT=1` has the stand-in blt into its own surface.
+- A failing driver `Blt` or draw is logged with its arguments, along with the driver's `OpenResource` and the RVAs
+  of its entry points.
+
 Two more things the fake kernel had to get right for this:
 
 - Display modes need `Flags.ValidatedAgainstMonitorCaps`. Win7's `BuildModeTableLH` counts only validated modes,

@@ -2,8 +2,11 @@
 // (kmtfake.cpp) and the null user-mode driver (nullumd.dll). Runs a device lifecycle shaped like a video renderer's:
 // create, textures and a render target, bind, draw, present, release while bound, reset, destroy.
 //
-//   w7host [--ex] [--evrcp] [--guard] [--adapter N] [--rounds N] [--dump-caps]
+//   w7host [--ex] [--evrcp] [--guard] [--adapter N] [--rounds N] [--dump-caps] [--dwm NAME]
 //          [--bpmod DLL] [--bp RVA[,RVA...] [--trace] [--watch OFF]] [runtime.dll] [umd.dll]
+//
+// --dwm NAME: be the stand-in for Windows 7's DWM instead of running the lifecycle. Processes with W7RT_DWM=NAME
+// then see a composited desktop and present into redirection surfaces made here (kmtfake.cpp, "shared resources").
 //
 // umd.dll may be a real vendor driver such as NVIDIA's nvd3dumx.dll (README.md, "A real vendor driver").
 // --dump-caps and the RVAs in it are for d3d9.dll 6.1.7601.17514 only. See README.md for --bp, --trace, --bpmod
@@ -35,6 +38,7 @@ static int g_bpHits;
 static bool g_trace;
 static ULONG_PTR g_watchOff; // --watch OFF, see BpVeh
 static bool g_evrcpPresent;  // --evrcp: show the window and present with PresentEx, see Round
+static bool g_stretchRect;   // --stretchrect: StretchRect the render target onto the back buffer each round
 
 static void ArmBp(CONTEXT* c)
 {
@@ -197,6 +201,18 @@ static void Round(IDirect3DDevice9* dev, int r)
     CHECK("SetFVF", dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1));
     CHECK("DrawPrimitiveUP", dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(V)));
     CHECK("EndScene", dev->EndScene());
+    if (g_stretchRect && rt) { // --stretchrect: a driver Blt between two default-pool surfaces, no sharing involved
+        IDirect3DSurface9 *from = nullptr, *to = nullptr;
+        rt->GetSurfaceLevel(0, &from);
+        dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &to);
+        RECT half = {0, 0, 320, 180};
+        if (from && to) {
+            CHECK("StretchRect rt -> backbuffer", dev->StretchRect(from, nullptr, to, nullptr, D3DTEXF_LINEAR));
+            CHECK("StretchRect rt -> part, point", dev->StretchRect(from, nullptr, to, &half, D3DTEXF_POINT));
+        }
+        if (from) from->Release();
+        if (to) to->Release();
+    }
     IDirect3DDevice9Ex* dx = nullptr;
     if (g_evrcpPresent && SUCCEEDED(dev->QueryInterface(__uuidof(IDirect3DDevice9Ex), (void**)&dx)) && dx) {
         // As EVR-CP presents: PresentEx on a shown window (a hidden one returns before the driver is reached).
@@ -216,7 +232,7 @@ static void Round(IDirect3DDevice9* dev, int r)
 
 int wmain(int argc, wchar_t** argv)
 {
-    bool ex = false, dumpCaps = false, guard = false, evrcp = false;
+    bool ex = false, dumpCaps = false, guard = false, evrcp = false, dwm = false;
     const wchar_t* bpmod = nullptr; // --bpmod DLL: the --bp RVAs are in this module (loaded here first), not the runtime
     UINT adapter = 0;
     int rounds = 3;
@@ -231,6 +247,11 @@ int wmain(int argc, wchar_t** argv)
         else if (!wcscmp(argv[i], L"--bpmod") && i + 1 < argc) bpmod = argv[++i];
         else if (!wcscmp(argv[i], L"--watch") && i + 1 < argc) g_watchOff = wcstoull(argv[++i], nullptr, 16);
         else if (!wcscmp(argv[i], L"--evrcp")) evrcp = ex = true;
+        else if (!wcscmp(argv[i], L"--stretchrect")) g_stretchRect = true;
+        else if (!wcscmp(argv[i], L"--dwm") && i + 1 < argc) {
+            dwm = ex = true;
+            SetEnvironmentVariableW(L"W7RT_DWM", argv[++i]); // before KmtInstall, which maps the shared records
+        }
         else if (!wcscmp(argv[i], L"--adapter") && i + 1 < argc) adapter = _wtoi(argv[++i]);
         else if (!wcscmp(argv[i], L"--rounds") && i + 1 < argc) rounds = _wtoi(argv[++i]);
         else if (!wcscmp(argv[i], L"--bp") && i + 1 < argc) {
@@ -350,6 +371,7 @@ int wmain(int argc, wchar_t** argv)
     } else {
         CHECK("CreateDevice", d3d->CreateDevice(adapter, D3DDEVTYPE_HAL, w, flags, &pp, &dev));
     }
+    if (dev && dwm) return KmtDwmServe((IDirect3DDevice9Ex*)dev); // until the process is ended
     if (dev) {
         for (int r = 0; r < rounds; r++) Round(dev, r);
         CHECK("Reset", dev->Reset(&pp));

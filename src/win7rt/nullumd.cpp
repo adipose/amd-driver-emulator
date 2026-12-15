@@ -166,14 +166,28 @@ static UINT BytesPerPixelX16(D3DDDIFORMAT f) // bytes per pixel times 16, so blo
     }
 }
 
-static HRESULT APIENTRY CreateResource(HANDLE, D3DDDIARG_CREATERESOURCE* a)
+// The driver's device: the runtime's handle for it and the runtime's callbacks, which a shared resource needs.
+struct Device {
+    HANDLE runtime;
+    D3DDDI_DEVICECALLBACKS callbacks;
+};
+
+// What a shared resource tells another process's driver through the kernel: one allocation's private data.
+struct SharedDesc {
+    DWORD magic; // 'NULS'
+    D3DDDIFORMAT format;
+    UINT width, height;
+};
+constexpr DWORD kSharedMagic = 'NULS';
+
+static Resource* NewResource(D3DDDIFORMAT format, D3DDDI_POOL pool, UINT count, const D3DDDI_SURFACEINFO* surfs)
 {
     auto* r = new (HeapAlloc(g_heap, HEAP_ZERO_MEMORY, sizeof(Resource))) Resource();
-    r->format = a->Format;
-    r->pool = a->Pool;
-    UINT bpp16 = BytesPerPixelX16(a->Format);
-    for (UINT i = 0; i < a->SurfCount; i++) {
-        const D3DDDI_SURFACEINFO& s = a->pSurfList[i];
+    r->format = format;
+    r->pool = pool;
+    UINT bpp16 = BytesPerPixelX16(format);
+    for (UINT i = 0; i < count; i++) {
+        const D3DDDI_SURFACEINFO& s = surfs[i];
         UINT w = s.Width ? s.Width : 1, h = s.Height ? s.Height : 1, d = s.Depth ? s.Depth : 1;
         UINT pitch = bpp16 ? (w * bpp16 + 15) / 16 : w;
         pitch = (pitch + 63) & ~63u;
@@ -190,10 +204,50 @@ static HRESULT APIENTRY CreateResource(HANDLE, D3DDDIARG_CREATERESOURCE* a)
         r->pitch.push_back(pitch);
         r->slice.push_back(slice);
     }
+    return r;
+}
+
+static HRESULT APIENTRY CreateResource(HANDLE hDevice, D3DDDIARG_CREATERESOURCE* a)
+{
+    Resource* r = NewResource(a->Format, a->Pool, a->SurfCount, a->pSurfList);
     W7Log("nullumd: CreateResource fmt %d pool %d %ux%u surfs %u flags %08x rt %p -> %p", (int)a->Format,
           (int)a->Pool, a->SurfCount ? a->pSurfList[0].Width : 0, a->SurfCount ? a->pSurfList[0].Height : 0,
           a->SurfCount, a->Flags.Value, a->hResource, (void*)r);
+    if (a->Flags.SharedResource && a->SurfCount) {
+        // A real driver allocates every video-memory resource through the kernel; this one only does it for shared
+        // ones, so that the kernel can hand them to another process. The memory stays on this heap.
+        auto* dev = (Device*)hDevice;
+        SharedDesc desc = {kSharedMagic, a->Format, a->pSurfList[0].Width, a->pSurfList[0].Height};
+        D3DDDI_ALLOCATIONINFO info = {};
+        info.pPrivateDriverData = &desc;
+        info.PrivateDriverDataSize = sizeof(desc);
+        D3DDDICB_ALLOCATE alloc = {};
+        alloc.hResource = a->hResource;
+        alloc.NumAllocations = 1;
+        alloc.pAllocationInfo = &info;
+        HRESULT hr = dev->callbacks.pfnAllocateCb(dev->runtime, &alloc);
+        W7Log("nullumd:   shared: AllocateCb -> %08lx, kernel resource %x", (unsigned long)hr, alloc.hKMResource);
+        if (FAILED(hr)) return hr;
+    }
     a->hResource = r;
+    return S_OK;
+}
+
+// Another process's shared resource, as the kernel describes it: a new resource of the same size and format.
+static HRESULT APIENTRY OpenResource(HANDLE, D3DDDIARG_OPENRESOURCE* o)
+{
+    const auto* desc = o->NumAllocations ? (const SharedDesc*)o->pOpenAllocationInfo[0].pPrivateDriverData : nullptr;
+    if (!desc || o->pOpenAllocationInfo[0].PrivateDriverDataSize < sizeof(SharedDesc) || desc->magic != kSharedMagic) {
+        W7Log("nullumd: OpenResource: not a resource this driver shared");
+        return E_INVALIDARG;
+    }
+    D3DDDI_SURFACEINFO s = {};
+    s.Width = desc->width;
+    s.Height = desc->height;
+    Resource* r = NewResource(desc->format, D3DDDIPOOL_VIDEOMEMORY, 1, &s);
+    W7Log("nullumd: OpenResource fmt %d %ux%u, kernel resource %x -> %p", (int)desc->format, desc->width,
+          desc->height, o->hKMResource, (void*)r);
+    o->hResource = r;
     return S_OK;
 }
 
@@ -295,6 +349,7 @@ static HRESULT APIENTRY CreateDevice(HANDLE hAdapter, D3DDDIARG_CREATEDEVICE* a)
     static_assert(kFuncCount < 256, "table larger than the stub set");
     FillStubs((void**)f, std::make_integer_sequence<int, kFuncCount>());
     f->pfnCreateResource = CreateResource;
+    f->pfnOpenResource = OpenResource;
     f->pfnDestroyResource = DestroyResource;
     f->pfnLock = Lock;
     f->pfnLockAsync = LockAsync;
@@ -306,8 +361,11 @@ static HRESULT APIENTRY CreateDevice(HANDLE hAdapter, D3DDDIARG_CREATEDEVICE* a)
     f->pfnValidateDevice = ValidateDevice;
     f->pfnGetInfo = GetInfo;
     f->pfnDestroyDevice = DestroyDevice;
-    // The driver's device handle: anything non-null and distinct.
-    a->hDevice = HeapAlloc(g_heap, HEAP_ZERO_MEMORY, 64);
+    // The driver's device handle, which carries what CreateResource needs to allocate a shared resource.
+    auto* dev = (Device*)HeapAlloc(g_heap, HEAP_ZERO_MEMORY, sizeof(Device));
+    dev->runtime = a->hDevice;
+    if (a->pCallbacks) dev->callbacks = *a->pCallbacks;
+    a->hDevice = dev;
     return S_OK;
 }
 

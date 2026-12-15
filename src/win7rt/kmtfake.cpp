@@ -16,6 +16,8 @@
 #include <d3dkmthk.h>
 #include <d3d9.h>
 #include <d3dumddi.h>
+#include <intrin.h>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -261,6 +263,9 @@ static NTSTATUS APIENTRY Render(D3DKMT_RENDER* a)
     return 0;
 }
 
+static void RecordShared(D3DKMT_CREATEALLOCATION* a); // see "shared resources" below
+static void ReleaseOwnShare(D3DKMT_HANDLE resource);
+
 static NTSTATUS APIENTRY CreateAllocation(D3DKMT_CREATEALLOCATION* a)
 {
     if (a->Flags.CreateResource) a->hResource = NewHandle();
@@ -270,13 +275,16 @@ static NTSTATUS APIENTRY CreateAllocation(D3DKMT_CREATEALLOCATION* a)
         ai.hAllocation = NewHandle();
         g_allocMem[ai.hAllocation] = ai.pSystemMem ? (void*)ai.pSystemMem : nullptr;
     }
-    W7Log("kmt: CreateAllocation %u allocs, resource %x", a->NumAllocations, a->hResource);
+    W7Log("kmt: CreateAllocation %u allocs, resource %x%s", a->NumAllocations, a->hResource,
+          a->Flags.CreateShared ? ", shared" : "");
+    if (a->Flags.CreateShared && a->Flags.CreateResource) RecordShared(a);
     return 0;
 }
 
 static NTSTATUS APIENTRY DestroyAllocation(D3DKMT_DESTROYALLOCATION* a)
 {
     std::lock_guard<std::mutex> g(g_lock);
+    if (a->hResource) ReleaseOwnShare(a->hResource);
     for (UINT i = 0; i < a->AllocationCount; i++) {
         auto it = g_allocMem.find(a->phAllocationList[i]);
         if (it != g_allocMem.end()) g_allocMem.erase(it); // the pages stay mapped: a late write lands harmlessly
@@ -337,6 +345,13 @@ static NTSTATUS APIENTRY KmtEscape(D3DKMT_ESCAPE* a)
     UINT n = a->PrivateDriverDataSize;
     W7Log("kmt: Escape type %d flags %x size %u: %08lx %08lx %08lx %08lx %08lx %08lx", (int)a->Type, a->Flags.Value, n,
           n > 0 ? d[0] : 0, n > 4 ? d[1] : 0, n > 8 ? d[2] : 0, n > 12 ? d[3] : 0, n > 16 ? d[4] : 0, n > 20 ? d[5] : 0);
+    // W7RT_ESC_DUMP=<code>: log every dword of that escape's request (as sent) and reply (as answered).
+    char dump[16] = "";
+    bool dumpIt = d && n >= 20 && GetEnvironmentVariableA("W7RT_ESC_DUMP", dump, sizeof dump) &&
+                  strtoul(dump, nullptr, 16) == d[4];
+    if (dumpIt)
+        for (UINT i = 0; i + 16 <= n; i += 16)
+            W7Log("kmt:   request +%03x: %08lx %08lx %08lx %08lx", i, d[i / 4], d[i / 4 + 1], d[i / 4 + 2], d[i / 4 + 3]);
     if (d && n >= 20) {
         char var[32];
         sprintf_s(var, "W7RT_ESC_%08lX", d[4]);
@@ -345,6 +360,213 @@ static NTSTATUS APIENTRY KmtEscape(D3DKMT_ESCAPE* a)
     }
     return 0;
 }
+
+// ---- shared resources, and a stand-in for the Windows 7 DWM ------------------------------------------------------
+//
+// A shared resource is what the kernel keeps of its creation: the runtime's private data, the driver's resource
+// data, and each allocation's driver data, under a global share handle another process can open. Those records live
+// in a section, named from W7RT_DWM when it is set so that two processes on the fake kernel can open each other's
+// resources, otherwise private to the process.
+//
+// The composited desktop: Win7's d3d9 presents a windowed swap chain into the window's DWM redirection surface, a
+// shared render target the DWM made, which it asks dwmapi for (#100), opens, blts into, and reports updated (#101).
+// The DWM's surface was made by the same vendor's driver, so its driver data is in that driver's own format. The
+// stand-in is a second process on the same runtime and driver, `w7host --dwm NAME` (KmtDwmServe), which makes a
+// shared A8R8G8B8 render target per window on request. Its objects stay in its own heap, as the real DWM's did.
+
+namespace {
+constexpr int kRecords = 32;
+constexpr UINT kRecordBytes = 64 * 1024;
+constexpr int kMaxAllocs = 8;
+struct ShareRecord {
+    volatile LONG state; // 0 free, 1 being written, 2 ready
+    D3DKMT_HANDLE share;
+    UINT runtimeSize, resourceSize, numAllocs, allocSize[kMaxAllocs];
+    BYTE data[kRecordBytes]; // runtime data, resource driver data, then each allocation's driver data
+};
+struct ShareSection {
+    volatile LONG nextShare;
+    volatile LONG serverReady, serverPid;
+    // One request at a time, under the -lock mutex: the window and its client size, answered with a share handle.
+    ULONGLONG reqHwnd;
+    UINT reqWidth, reqHeight;
+    D3DKMT_HANDLE replyShare;
+    LONG replyHr;
+    ShareRecord rec[kRecords];
+};
+}
+
+static ShareSection* g_share;
+static wchar_t g_dwmName[64]; // W7RT_DWM, empty when there is no stand-in DWM
+static std::map<D3DKMT_HANDLE, int> g_ownShares; // a resource this process created shared -> its record
+
+static void DwmObjectName(wchar_t* out, size_t n, const wchar_t* suffix)
+{
+    swprintf_s(out, n, L"Local\\w7rt-dwm-%ls%ls", g_dwmName, suffix);
+}
+
+static void MapShareSection()
+{
+    if (g_share) return;
+    GetEnvironmentVariableW(L"W7RT_DWM", g_dwmName, ARRAYSIZE(g_dwmName));
+    wchar_t name[128];
+    DwmObjectName(name, ARRAYSIZE(name), L"");
+    HANDLE m = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(ShareSection),
+                                  g_dwmName[0] ? name : nullptr);
+    g_share = m ? (ShareSection*)MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(ShareSection)) : nullptr;
+    W7Log("kmt: shared resource records %ls%ls", g_dwmName[0] ? L"in " : L"private to the process",
+          g_dwmName[0] ? name : L"");
+}
+
+static ShareRecord* FindShare(D3DKMT_HANDLE share)
+{
+    if (!g_share) return nullptr;
+    for (auto& r : g_share->rec)
+        if (r.state == 2 && r.share == share) return &r;
+    return nullptr;
+}
+
+static void RecordShared(D3DKMT_CREATEALLOCATION* a)
+{
+    MapShareSection();
+    if (!g_share) return;
+    UINT need = a->PrivateRuntimeDataSize + a->PrivateDriverDataSize;
+    for (UINT i = 0; i < a->NumAllocations; i++) need += a->pAllocationInfo[i].PrivateDriverDataSize;
+    if (a->NumAllocations > kMaxAllocs || need > kRecordBytes) {
+        W7Log("kmt: shared resource too large to record (%u allocations, %u bytes)", a->NumAllocations, need);
+        return;
+    }
+    for (int i = 0; i < kRecords; i++) {
+        ShareRecord& r = g_share->rec[i];
+        if (InterlockedCompareExchange(&r.state, 1, 0) != 0) continue;
+        r.share = 0x7f000000 | ((D3DKMT_HANDLE)InterlockedIncrement(&g_share->nextShare) << 2);
+        r.runtimeSize = a->PrivateRuntimeDataSize;
+        r.resourceSize = a->PrivateDriverDataSize;
+        r.numAllocs = a->NumAllocations;
+        BYTE* p = r.data;
+        if (r.runtimeSize) memcpy(p, a->pPrivateRuntimeData, r.runtimeSize);
+        p += r.runtimeSize;
+        if (r.resourceSize) memcpy(p, a->pPrivateDriverData, r.resourceSize);
+        p += r.resourceSize;
+        for (UINT k = 0; k < r.numAllocs; k++) {
+            r.allocSize[k] = a->pAllocationInfo[k].PrivateDriverDataSize;
+            if (r.allocSize[k]) memcpy(p, a->pAllocationInfo[k].pPrivateDriverData, r.allocSize[k]);
+            p += r.allocSize[k];
+        }
+        a->hGlobalShare = r.share;
+        g_ownShares[a->hResource] = i;
+        char dump[4] = "";
+        if (GetEnvironmentVariableA("W7RT_SHARE_DUMP", dump, sizeof dump) && dump[0] == '1')
+            for (UINT k = 0; k + 16 <= need; k += 16) {
+                const DWORD* d = (const DWORD*)(r.data + k);
+                W7Log("kmt:   share data +%03x: %08lx %08lx %08lx %08lx", k, d[0], d[1], d[2], d[3]);
+            }
+        InterlockedExchange(&r.state, 2);
+        W7Log("kmt: shared resource %x -> global %x: runtime data %u, resource data %u, %u allocations (%u bytes)",
+              a->hResource, r.share, r.runtimeSize, r.resourceSize, r.numAllocs, need - r.runtimeSize - r.resourceSize);
+        return;
+    }
+    W7Log("kmt: no free shared resource record");
+}
+
+static void ReleaseOwnShare(D3DKMT_HANDLE resource)
+{
+    auto own = g_ownShares.find(resource);
+    if (own == g_ownShares.end()) return;
+    W7Log("kmt: shared resource %x destroyed, global %x released", resource, g_share->rec[own->second].share);
+    InterlockedExchange(&g_share->rec[own->second].state, 0);
+    g_ownShares.erase(own);
+}
+
+static NTSTATUS APIENTRY QueryResourceInfo(D3DKMT_QUERYRESOURCEINFO* a)
+{
+    std::lock_guard<std::mutex> g(g_lock);
+    ShareRecord* r = FindShare(a->hGlobalShare);
+    if (!r) {
+        W7Log("kmt: QueryResourceInfo %x: not a shared resource on the fake kernel", a->hGlobalShare);
+        return (NTSTATUS)0xC000000DL; // STATUS_INVALID_PARAMETER
+    }
+    if (a->pPrivateRuntimeData && a->PrivateRuntimeDataSize >= r->runtimeSize)
+        memcpy(a->pPrivateRuntimeData, r->data, r->runtimeSize);
+    a->PrivateRuntimeDataSize = r->runtimeSize;
+    a->ResourcePrivateDriverDataSize = r->resourceSize;
+    a->NumAllocations = r->numAllocs;
+    UINT total = 0;
+    for (UINT k = 0; k < r->numAllocs; k++) total += r->allocSize[k];
+    a->TotalPrivateDriverDataSize = total;
+    W7Log("kmt: QueryResourceInfo %x: runtime data %u, resource data %u, %u allocations, %u bytes", a->hGlobalShare,
+          r->runtimeSize, r->resourceSize, r->numAllocs, total);
+    return 0;
+}
+
+static NTSTATUS APIENTRY OpenResource(D3DKMT_OPENRESOURCE* a)
+{
+    std::lock_guard<std::mutex> g(g_lock);
+    ShareRecord* r = FindShare(a->hGlobalShare);
+    UINT total = 0;
+    if (r)
+        for (UINT k = 0; k < r->numAllocs; k++) total += r->allocSize[k];
+    if (!r || a->NumAllocations < r->numAllocs || a->PrivateRuntimeDataSize < r->runtimeSize ||
+        a->ResourcePrivateDriverDataSize < r->resourceSize || a->TotalPrivateDriverDataBufferSize < total) {
+        W7Log("kmt: OpenResource %x refused: %s", a->hGlobalShare, r ? "a buffer is too small" : "unknown handle");
+        return (NTSTATUS)0xC000000DL;
+    }
+    const BYTE* p = r->data;
+    if (a->pPrivateRuntimeData) memcpy(a->pPrivateRuntimeData, p, r->runtimeSize);
+    a->PrivateRuntimeDataSize = r->runtimeSize;
+    p += r->runtimeSize;
+    if (a->pResourcePrivateDriverData) memcpy(a->pResourcePrivateDriverData, p, r->resourceSize);
+    a->ResourcePrivateDriverDataSize = r->resourceSize;
+    p += r->resourceSize;
+    BYTE* out = (BYTE*)a->pTotalPrivateDriverDataBuffer;
+    for (UINT k = 0; k < r->numAllocs; k++) {
+        D3DDDI_OPENALLOCATIONINFO& o = a->pOpenAllocationInfo[k];
+        memcpy(out, p, r->allocSize[k]);
+        o.pPrivateDriverData = out;
+        o.PrivateDriverDataSize = r->allocSize[k];
+        o.hAllocation = NewHandle();
+        g_allocMem[o.hAllocation] = nullptr;
+        out += r->allocSize[k];
+        p += r->allocSize[k];
+    }
+    a->NumAllocations = r->numAllocs;
+    a->hResource = NewHandle();
+    W7Log("kmt: OpenResource %x -> resource %x, %u allocations", a->hGlobalShare, a->hResource, r->numAllocs);
+    return 0;
+}
+
+// The client side of the stand-in DWM: the window's surface for its current client size, made once per size.
+static D3DKMT_HANDLE DwmSurfaceFor(HWND w, UINT width, UINT height)
+{
+    struct Cached { HWND w; UINT width, height; D3DKMT_HANDLE share; };
+    static Cached cache[16];
+    static int next;
+    for (auto& c : cache)
+        if (c.w == w && c.width == width && c.height == height) return c.share;
+    wchar_t name[128];
+    DwmObjectName(name, ARRAYSIZE(name), L"-lock");
+    static HANDLE lock = CreateMutexW(nullptr, FALSE, name);
+    DwmObjectName(name, ARRAYSIZE(name), L"-req");
+    static HANDLE req = CreateEventW(nullptr, FALSE, FALSE, name);
+    DwmObjectName(name, ARRAYSIZE(name), L"-ack");
+    static HANDLE ack = CreateEventW(nullptr, FALSE, FALSE, name);
+    if (WaitForSingleObject(lock, 10000) != WAIT_OBJECT_0) return 0;
+    g_share->reqHwnd = (ULONGLONG)(ULONG_PTR)w;
+    g_share->reqWidth = width;
+    g_share->reqHeight = height;
+    g_share->replyShare = 0;
+    ResetEvent(ack);
+    SetEvent(req);
+    bool answered = WaitForSingleObject(ack, 10000) == WAIT_OBJECT_0;
+    D3DKMT_HANDLE share = answered && g_share->replyHr >= 0 ? g_share->replyShare : 0;
+    W7Log("kmt: stand-in DWM surface for %p %ux%u -> %x (%s, hr %08lx)", (void*)w, width, height, share,
+          answered ? "answered" : "no answer in 10 s", (unsigned long)g_share->replyHr);
+    ReleaseMutex(lock);
+    if (share) cache[next++ % 16] = {w, width, height, share};
+    return share;
+}
+
+static bool DwmOn() { return g_share && g_dwmName[0] && g_share->serverReady; }
 
 // ---- everything else: succeed and log the first call ------------------------------------------------------------
 
@@ -390,6 +612,8 @@ static const Fake g_fakes[] = {
     {"D3DKMTCreateSynchronizationObject", (void*)CreateSynchronizationObject},
     {"D3DKMTQueryAllocationResidency", (void*)QueryAllocationResidency},
     {"D3DKMTEscape", (void*)KmtEscape},
+    {"D3DKMTQueryResourceInfo", (void*)QueryResourceInfo},
+    {"D3DKMTOpenResource", (void*)OpenResource},
 };
 
 // GDI-only helpers that need no adapter keep their real implementations.
@@ -461,31 +685,55 @@ static HRESULT APIENTRY WrapPresent(HANDLE h, const D3DDDIARG_PRESENT* p)
     if (n == 1 || n % 100 == 0) W7Log("kmt: driver Present #%ld, %ld draws and %ld blts so far", n, g_draws, g_blts);
     return g_realPresent(h, p);
 }
+// A failing driver call is logged, the first ten of each kind: the runtime only turns it into E_FAIL.
+static HRESULT DriverResult(const char* what, HRESULT hr)
+{
+    static volatile LONG failures;
+    if (FAILED(hr) && InterlockedIncrement(&failures) <= 10)
+        W7Log("kmt: driver %s -> %08lx (draw %ld, blt %ld, present %ld)", what, (unsigned long)hr, g_draws, g_blts,
+              g_presents);
+    return hr;
+}
 static HRESULT APIENTRY WrapDraw(HANDLE h, const D3DDDIARG_DRAWPRIMITIVE* d, const UINT* f)
 {
     InterlockedIncrement(&g_draws);
-    return g_realDraw(h, d, f);
+    return DriverResult("DrawPrimitive", g_realDraw(h, d, f));
 }
 static HRESULT APIENTRY WrapDrawIndexed(HANDLE h, const D3DDDIARG_DRAWINDEXEDPRIMITIVE* d)
 {
     InterlockedIncrement(&g_draws);
-    return g_realDrawIndexed(h, d);
+    return DriverResult("DrawIndexedPrimitive", g_realDrawIndexed(h, d));
 }
 static HRESULT APIENTRY WrapDraw2(HANDLE h, const D3DDDIARG_DRAWPRIMITIVE2* d)
 {
     InterlockedIncrement(&g_draws);
-    return g_realDraw2(h, d);
+    return DriverResult("DrawPrimitive2", g_realDraw2(h, d));
 }
 static HRESULT APIENTRY WrapDrawIndexed2(HANDLE h, const D3DDDIARG_DRAWINDEXEDPRIMITIVE2* d, UINT s, const void* i,
                                          const UINT* f)
 {
     InterlockedIncrement(&g_draws);
-    return g_realDrawIndexed2(h, d, s, i, f);
+    return DriverResult("DrawIndexedPrimitive2", g_realDrawIndexed2(h, d, s, i, f));
 }
 static HRESULT APIENTRY WrapBlt(HANDLE h, const D3DDDIARG_BLT* b)
 {
     InterlockedIncrement(&g_blts);
-    return g_realBlt(h, b);
+    HRESULT hr = DriverResult("Blt", g_realBlt(h, b));
+    if (FAILED(hr) && g_blts <= 10)
+        W7Log("kmt:   Blt src %p/%u (%ld,%ld)-(%ld,%ld) dst %p/%u (%ld,%ld)-(%ld,%ld) flags %08x", b->hSrcResource,
+              b->SrcSubResourceIndex, b->SrcRect.left, b->SrcRect.top, b->SrcRect.right, b->SrcRect.bottom,
+              b->hDstResource, b->DstSubResourceIndex, b->DstRect.left, b->DstRect.top, b->DstRect.right,
+              b->DstRect.bottom, b->Flags.Value);
+    return hr;
+}
+static decltype(D3DDDI_DEVICEFUNCS::pfnOpenResource) g_realOpenResource;
+static HRESULT APIENTRY WrapOpenResource(HANDLE h, D3DDDIARG_OPENRESOURCE* o)
+{
+    HRESULT hr = g_realOpenResource(h, o);
+    W7Log("kmt: driver OpenResource kernel resource %x, %u allocations, %u bytes of resource data, flags %08x -> "
+          "%08lx, resource %p", o->hKMResource, o->NumAllocations, o->PrivateDriverDataSize, o->Flags.Value,
+          (unsigned long)hr, o->hResource);
+    return hr;
 }
 
 static HRESULT APIENTRY WrapCreateDevice(HANDLE h, D3DDDIARG_CREATEDEVICE* c)
@@ -506,6 +754,16 @@ static HRESULT APIENTRY WrapCreateDevice(HANDLE h, D3DDDIARG_CREATEDEVICE* c)
         wrap(f->pfnDrawPrimitive2, g_realDraw2, WrapDraw2);
         wrap(f->pfnDrawIndexedPrimitive2, g_realDrawIndexed2, WrapDrawIndexed2);
         wrap(f->pfnBlt, g_realBlt, WrapBlt);
+        wrap(f->pfnOpenResource, g_realOpenResource, WrapOpenResource);
+        // Where they are in the driver, for w7host --bpmod <driver> --bp.
+        static volatile LONG shown;
+        if (g_driver && !InterlockedExchange(&shown, 1)) {
+            auto rva = [](auto p) { return (unsigned long long)((BYTE*)p - (BYTE*)g_driver); };
+            W7Log("kmt: driver rvas: Present %llx DrawPrimitive %llx DrawIndexedPrimitive %llx DrawPrimitive2 %llx "
+                  "DrawIndexedPrimitive2 %llx Blt %llx OpenResource %llx Lock %llx", rva(g_realPresent), rva(g_realDraw),
+                  rva(g_realDrawIndexed), rva(g_realDraw2), rva(g_realDrawIndexed2), rva(g_realBlt),
+                  rva(g_realOpenResource), rva(f->pfnLock));
+        }
     }
     return hr;
 }
@@ -545,21 +803,118 @@ static int PatchModule(HMODULE target, bool runtime);
 // dwmapi by ordinal: #100, DwmpDxGetWindowSharedSurface, hands it a shared handle that this host's real DWM created.
 // The fake kernel cannot describe that handle (D3DKMTQueryResourceInfo), so every PresentEx failed with E_FAIL before
 // the driver was reached. These answers are those of a Windows 7 desktop without composition.
-static HRESULT WINAPI DesktopNotComposited(BOOL* composited) // #128, DwmpDxgiIsThreadDesktopComposited
+// With W7RT_DWM naming a running stand-in DWM (w7host --dwm), the desktop is composited instead and #100 hands out
+// that process's surface for the window; see "shared resources" above.
+static HRESULT WINAPI DesktopComposited(BOOL* composited) // #128, DwmpDxgiIsThreadDesktopComposited
 {
     static volatile LONG logged;
-    if (!InterlockedExchange(&logged, 1)) W7Log("kmt: dwmapi #128 (desktop composited?) answered FALSE");
-    if (composited) *composited = FALSE;
+    if (!InterlockedExchange(&logged, 1)) W7Log("kmt: dwmapi #128 (desktop composited?) answered %d", (int)DwmOn());
+    if (composited) *composited = DwmOn();
     return S_OK;
 }
-static HRESULT WINAPI NoSharedSurface(HWND, LUID, HMONITOR, DWORD, DWORD* format, HANDLE* surface, UINT64* update)
+static HRESULT WINAPI WindowSharedSurface(HWND w, LUID, HMONITOR, DWORD flags, DWORD* format, HANDLE* surface,
+                                          UINT64* update)
 {
-    static volatile LONG logged;
-    if (!InterlockedExchange(&logged, 1)) W7Log("kmt: dwmapi #100 (window shared surface) answered composition off");
+    static volatile LONG calls;
+    LONG n = InterlockedIncrement(&calls);
     if (format) *format = 0;
     if (surface) *surface = nullptr;
     if (update) *update = 0;
-    return 0x80263001; // DWM_E_COMPOSITIONDISABLED
+    if (!DwmOn()) {
+        if (n == 1) W7Log("kmt: dwmapi #100 (window shared surface) answered composition off");
+        return 0x80263001; // DWM_E_COMPOSITIONDISABLED
+    }
+    // The redirection surface covers the whole window, frame included: the runtime blts the client area into it at
+    // the client's offset from the window's corner. A client-sized surface makes that blt run off its edge, and the
+    // driver refuses it.
+    RECT rc = {};
+    GetWindowRect(w, &rc);
+    LONG width = rc.right - rc.left, height = rc.bottom - rc.top;
+    D3DKMT_HANDLE share = width > 0 && height > 0 ? DwmSurfaceFor(w, width, height) : 0;
+    if (n <= 3 || n % 200 == 0)
+        W7Log("kmt: dwmapi #100 #%ld for %p flags %lx, window %ldx%ld -> %x", n, (void*)w, flags, width, height, share);
+    if (!share) return 0x80263001;
+    static volatile LONG64 updates;
+    if (format) *format = 87; // DXGI_FORMAT_B8G8R8A8_UNORM, the DWM's; the runtime maps it to A8R8G8B8
+    if (surface) *surface = (HANDLE)(ULONG_PTR)share;
+    if (update) *update = (UINT64)InterlockedIncrement64(&updates);
+    return S_OK;
+}
+// #101, DwmpDxUpdateWindowSharedSurface: the runtime has drawn into the surface. The stand-in composes nothing.
+static HRESULT WINAPI WindowSurfaceUpdated(HWND w, UINT64 update, DWORD flags, void*, RECT*)
+{
+    static volatile LONG calls;
+    LONG n = InterlockedIncrement(&calls);
+    if (n <= 3 || n % 200 == 0) W7Log("kmt: dwmapi #101 #%ld (surface updated) for %p update %llu flags %lx", n,
+                                      (void*)w, update, flags);
+    return S_OK;
+}
+
+// The runtime's other dwmapi ordinals go on to the host's dwmapi, logged the first few times each, so a run shows
+// whether a path calls them.
+using AnyFn = ULONG_PTR(WINAPI*)(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR);
+static AnyFn g_dwmReal[4];
+static const WORD kDwmLogged[4] = {125, 126, 129, 130};
+template <int I>
+static ULONG_PTR WINAPI DwmLogged(ULONG_PTR a, ULONG_PTR b, ULONG_PTR c, ULONG_PTR d, ULONG_PTR e, ULONG_PTR f,
+                                  ULONG_PTR g, ULONG_PTR h)
+{
+    static volatile LONG calls;
+    ULONG_PTR r = g_dwmReal[I](a, b, c, d, e, f, g, h);
+    if (InterlockedIncrement(&calls) <= 3)
+        W7Log("kmt: dwmapi #%u (%p, %p, %p, %p) -> %llx, called from %p", kDwmLogged[I], (void*)a, (void*)b, (void*)c,
+              (void*)d, (unsigned long long)r, _ReturnAddress());
+    return r;
+}
+static void* const kDwmLoggedFn[4] = {(void*)DwmLogged<0>, (void*)DwmLogged<1>, (void*)DwmLogged<2>,
+                                      (void*)DwmLogged<3>};
+
+// The stand-in DWM's loop, run by `w7host --dwm NAME` on its own device: a shared render target per window and size,
+// the previous one for that window released, until the process is ended.
+int KmtDwmServe(IDirect3DDevice9Ex* dev)
+{
+    MapShareSection();
+    if (!g_share || !g_dwmName[0]) return 1;
+    wchar_t name[128];
+    DwmObjectName(name, ARRAYSIZE(name), L"-req");
+    HANDLE req = CreateEventW(nullptr, FALSE, FALSE, name);
+    DwmObjectName(name, ARRAYSIZE(name), L"-ack");
+    HANDLE ack = CreateEventW(nullptr, FALSE, FALSE, name);
+    struct Surface { ULONGLONG w; IDirect3DSurface9* s; };
+    Surface held[16] = {};
+    g_share->serverPid = (LONG)GetCurrentProcessId();
+    InterlockedExchange(&g_share->serverReady, 1);
+    W7Log("kmt: stand-in DWM %ls serving", g_dwmName);
+    for (LONG served = 0;; ) {
+        if (WaitForSingleObject(req, INFINITE) != WAIT_OBJECT_0) break;
+        IDirect3DSurface9* s = nullptr;
+        HANDLE shared = nullptr;
+        HRESULT hr = dev->CreateRenderTarget(g_share->reqWidth, g_share->reqHeight, D3DFMT_A8R8G8B8,
+                                             D3DMULTISAMPLE_NONE, 0, FALSE, &s, &shared);
+        if (s && GetEnvironmentVariableA("W7RT_DWM_SELFBLT", nullptr, 0)) {
+            // A diagnostic: the creator's own blt into the shared surface, against the opener's.
+            IDirect3DSurface9* src = nullptr;
+            dev->CreateRenderTarget(g_share->reqWidth, g_share->reqHeight, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0,
+                                    FALSE, &src, nullptr);
+            RECT part = {8, 31, (LONG)g_share->reqWidth - 8, (LONG)g_share->reqHeight - 8};
+            HRESULT b1 = src ? dev->StretchRect(src, nullptr, s, nullptr, D3DTEXF_NONE) : E_POINTER;
+            HRESULT b2 = src ? dev->StretchRect(src, nullptr, s, &part, D3DTEXF_LINEAR) : E_POINTER;
+            W7Log("kmt: stand-in DWM self-blt into its shared surface: whole %08lx, stretched part %08lx",
+                  (unsigned long)b1, (unsigned long)b2);
+            if (src) src->Release();
+        }
+        Surface* slot = nullptr;
+        for (auto& h : held)
+            if (h.w == g_share->reqHwnd || (!slot && !h.s)) slot = &h;
+        if (slot && slot->s) slot->s->Release();
+        if (slot) *slot = {g_share->reqHwnd, s};
+        g_share->replyHr = hr;
+        g_share->replyShare = SUCCEEDED(hr) ? (D3DKMT_HANDLE)(ULONG_PTR)shared : 0;
+        W7Log("kmt: stand-in DWM #%ld: %ux%u for window %llx -> hr %08lx, global %x", ++served, g_share->reqWidth,
+              g_share->reqHeight, g_share->reqHwnd, (unsigned long)hr, g_share->replyShare);
+        SetEvent(ack);
+    }
+    return 0;
 }
 
 // The runtime loads the user-mode driver itself, by the name QueryAdapterInfo gave it. A real vendor driver reaches
@@ -599,6 +954,7 @@ int KmtInstall(HMODULE target, const wchar_t* umdPath)
     wcscpy_s(g_umd, umdPath);
     g_gdi32 = GetModuleHandleW(L"gdi32.dll");
     StubTable(g_stubFn, std::make_integer_sequence<int, 128>());
+    MapShareSection();
     int changed = PatchModule(target, true);
     W7Log("kmt: installed on %p, %d import slots redirected, UMD %ls", (void*)target, changed, g_umd);
     return changed;
@@ -621,12 +977,18 @@ static int PatchModule(HMODULE target, bool runtime)
         auto* slots = (IMAGE_THUNK_DATA*)(base + d->FirstThunk);
         for (; names->u1.AddressOfData; names++, slots++) {
             if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) {
-                // dwmapi's Windows 7 DX redirection calls: see DesktopNotComposited.
+                // dwmapi's Windows 7 DX redirection calls: see WindowSharedSurface.
                 WORD ord = IMAGE_ORDINAL(names->u1.Ordinal);
                 void* to = !(runtime && dwm) ? nullptr
-                           : ord == 128      ? (void*)DesktopNotComposited
-                           : ord == 100      ? (void*)NoSharedSurface
+                           : ord == 128      ? (void*)DesktopComposited
+                           : ord == 100      ? (void*)WindowSharedSurface
+                           : ord == 101      ? (void*)WindowSurfaceUpdated
                                              : nullptr;
+                for (int k = 0; runtime && dwm && !to && k < 4; k++)
+                    if (ord == kDwmLogged[k]) {
+                        g_dwmReal[k] = (AnyFn)slots->u1.Function;
+                        to = kDwmLoggedFn[k];
+                    }
                 if (!to) continue;
                 DWORD old;
                 VirtualProtect(&slots->u1.Function, sizeof(void*), PAGE_READWRITE, &old);
