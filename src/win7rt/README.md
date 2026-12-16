@@ -71,6 +71,37 @@ free, including the texture released while still bound to stage 0. That covers t
 driver and this host's call sequence only. It says nothing yet about a real driver's own heap use or about
 the player's call sequence.
 
+### Windows' own page heap, without administrator rights
+
+The guard covers only the modules it is installed on, and never ntdll, kernel32, kernelbase or the CRTs (guarding
+those recurses). Windows' full page heap covers every heap in the process, but is normally switched on through
+Image File Execution Options in HKLM, which needs an administrator and applies to every process of that exe name on
+the machine, other sessions' players included. `w7pheap` sets it for one process instead:
+
+    build\w7pheap.exe -- <command line>
+    build\w7pheap.exe --test
+
+It starts the child suspended, sets `FLG_HEAP_PAGE_ALLOCS` (0x02000000) in the PEB's `NtGlobalFlag` (+0xBC on x64)
+before ntdll initializes, and resumes it. With no IFEO key for the exe ntdll keeps that value and puts every heap on
+page heap. It prints `pid N` on stderr and returns the child's exit code. `--test` is the check: it starts itself
+that way, frees a block and writes into it, and must report `write after free faulted` with allocations at page
+offset 0xfe0. Run it with `W7RT_GUARD=0`: page heap already does the guard's job, and the shim's exception handler
+still logs the stack of any fault. `Run-W7Shim.ps1 -PageHeap` uses it.
+
+### On a Windows 7 guest
+
+`w7run` drives one play, pause, close session natively, for a Windows 7 guest whose PowerShell 2 cannot run the
+host's runner:
+
+    build\w7run.exe [--pageheap] [--play S] [--pause S] [--wait S] -- <player command line>
+
+It finds the player's `MediaPlayerClassicW` window on its own desktop, posts `ID_PLAY_PAUSE` after `--play`
+seconds and `SC_CLOSE` after `--pause` more, and prints the exit code. The shim, the runtime and the fake kernel run
+unchanged on Windows 7 SP1, so under it the player has Windows 7's own ntdll, user32, win32k and media stack, and only
+the kernel's D3D side is faked. On a Hyper-V guest, `Copy-VMFile` puts the files in (Guest Service Interface), and
+the guest's synthetic keyboard (`Msvm_Keyboard.TypeText`) can type into a console. KVP does not carry guest values
+back from Integration Services 6.3.9600 on Windows 7, so results come back over TCP on the Default Switch.
+
 ## Under a real application: w7shim
 
 `build.ps1 -Target win7rt` also builds `build\w7shim\`: a proxy `d3d9.dll` with `d3d9w7.dll` and `nullumd.dll`
