@@ -38,6 +38,8 @@ static D3DKMT_HANDLE NewHandle() { return (D3DKMT_HANDLE)InterlockedAdd(&g_next,
 
 static std::mutex g_lock;
 static std::map<D3DKMT_HANDLE, void*> g_allocMem; // allocation -> memory a Lock returns
+static std::map<D3DKMT_HANDLE, int> g_lockDepth; // allocation -> Locks not yet matched by an Unlock (see Lock)
+static volatile LONG g_locks, g_unlocks;
 
 static void* Pages(size_t n) { return VirtualAlloc(nullptr, n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); }
 
@@ -272,8 +274,9 @@ static volatile LONG g_presents, g_draws, g_blts; // a real driver's entry point
 
 static NTSTATUS APIENTRY DestroyDevice(D3DKMT_DESTROYDEVICE* a)
 {
-    W7Log("kmt: DestroyDevice %x (a real driver's totals so far: %ld presents, %ld draws, %ld blts)%s", a->hDevice,
-          g_presents, g_draws, g_blts, Removed(a->hDevice) ? ", a removed device" : "");
+    W7Log("kmt: DestroyDevice %x (a real driver's totals so far: %ld presents, %ld draws, %ld blts, %ld locks, %ld "
+          "unlocks)%s", a->hDevice, g_presents, g_draws, g_blts, g_locks, g_unlocks,
+          Removed(a->hDevice) ? ", a removed device" : "");
     std::lock_guard<std::mutex> g(g_removeLock);
     g_devices.erase(a->hDevice);
     for (auto c = g_contextDevice.begin(); c != g_contextDevice.end();)
@@ -570,17 +573,68 @@ static NTSTATUS APIENTRY DestroyAllocation(D3DKMT_DESTROYALLOCATION* a)
     for (UINT i = 0; i < a->AllocationCount; i++) {
         auto it = g_allocMem.find(a->phAllocationList[i]);
         if (it != g_allocMem.end()) g_allocMem.erase(it); // the pages stay mapped: a late write lands harmlessly
+        auto l = g_lockDepth.find(a->phAllocationList[i]);
+        if (l != g_lockDepth.end()) {
+            W7Log("kmt: DestroyAllocation alloc %x DESTROYED WHILE LOCKED (depth %d)", l->first, l->second);
+            g_lockDepth.erase(l);
+        }
     }
     return 0;
+}
+
+// Lock and Unlock. On real hardware D3DKMTLock reaches the kernel driver's DxgkDdiLock (nvlddmkm 301.42: the
+// function stored at +0x44 of the DDI table, FUN_00d572f4, which maps the allocation's locked pages with
+// MmMapLockedPagesSpecifyCache and keeps the mapping in its allocation record until Unlock). Here a Lock only hands
+// back memory, so what can be learnt is the call pattern: which allocations are locked, how often, and whether one
+// is locked again, unlocked when not locked, or destroyed while still locked. Those three are always logged;
+// W7RT_LOCKLOG=1 also logs every call with its caller.
+static int g_lockLog = -1;
+
+static bool LockLogOn()
+{
+    if (g_lockLog < 0) {
+        char v[8] = "";
+        g_lockLog = GetEnvironmentVariableA("W7RT_LOCKLOG", v, sizeof v) && v[0] == '1';
+    }
+    return g_lockLog == 1;
 }
 
 static NTSTATUS APIENTRY Lock(D3DKMT_LOCK* a)
 {
     if (Removed(a->hDevice)) return RemovedAnswer("Lock on device", a->hDevice);
+    char who[96];
+    Caller(who, sizeof who);
     std::lock_guard<std::mutex> g(g_lock);
     void*& m = g_allocMem[a->hAllocation];
+    bool sysmem = m != nullptr;
     if (!m) m = Pages(32 << 20);
     a->pData = m;
+    int depth = ++g_lockDepth[a->hAllocation];
+    LONG n = InterlockedIncrement(&g_locks);
+    if (depth > 1)
+        W7Log("kmt: Lock alloc %x AGAIN while locked (depth %d), by %s", a->hAllocation, depth, who);
+    else if (LockLogOn())
+        W7Log("kmt: Lock #%ld alloc %x -> %p%s flags %x, by %s", n, a->hAllocation, m, sysmem ? " (pSystemMem)" : "",
+              a->Flags.Value, who);
+    return 0;
+}
+
+static NTSTATUS APIENTRY Unlock(D3DKMT_UNLOCK* a)
+{
+    char who[96];
+    Caller(who, sizeof who);
+    std::lock_guard<std::mutex> g(g_lock);
+    for (UINT i = 0; i < a->NumAllocations; i++) {
+        D3DKMT_HANDLE h = a->phAllocations[i];
+        LONG n = InterlockedIncrement(&g_unlocks);
+        auto it = g_lockDepth.find(h);
+        if (it == g_lockDepth.end() || it->second <= 0) {
+            W7Log("kmt: Unlock alloc %x that is NOT LOCKED, by %s", h, who);
+            continue;
+        }
+        if (--it->second == 0) g_lockDepth.erase(it);
+        if (LockLogOn()) W7Log("kmt: Unlock #%ld alloc %x, by %s", n, h, who);
+    }
     return 0;
 }
 
@@ -916,6 +970,7 @@ static const Fake g_fakes[] = {
     {"D3DKMTCreateAllocation2", (void*)CreateAllocation},
     {"D3DKMTDestroyAllocation", (void*)DestroyAllocation},
     {"D3DKMTLock", (void*)Lock},
+    {"D3DKMTUnlock", (void*)Unlock},
     {"D3DKMTGetDeviceState", (void*)GetDeviceState},
     {"D3DKMTGetScanLine", (void*)GetScanLine},
     {"D3DKMTWaitForVerticalBlankEvent", (void*)WaitForVerticalBlankEvent},
