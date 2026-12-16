@@ -372,9 +372,53 @@ static bool InGuardList(const wchar_t* name, size_t len)
     return false;
 }
 
+// A vendor driver's other channel to its kernel driver: NVIDIA's user-mode driver also opens \\.\NvAdminDevice and
+// sends resource-manager requests with DeviceIoControl, which the fake kernel never sees. With W7RT_SYSMEM=1 the
+// user-mode driver's CreateFile and DeviceIoControl imports are logged (and passed through: on a machine without
+// the device the open fails, as it does here, and the driver skips what it wanted).
+static HANDLE WINAPI HookCreateFileA(LPCSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disp,
+                                     DWORD flags, HANDLE tmpl)
+{
+    HANDLE h = CreateFileA(name, access, share, sa, disp, flags, tmpl);
+    W7Log("umd: CreateFileA(%s) -> %p (error %lu)", name ? name : "(null)", h, h == INVALID_HANDLE_VALUE ? GetLastError() : 0);
+    return h;
+}
+static HANDLE WINAPI HookCreateFileW(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disp,
+                                     DWORD flags, HANDLE tmpl)
+{
+    HANDLE h = CreateFileW(name, access, share, sa, disp, flags, tmpl);
+    W7Log("umd: CreateFileW(%ls) -> %p (error %lu)", name ? name : L"(null)", h, h == INVALID_HANDLE_VALUE ? GetLastError() : 0);
+    return h;
+}
+static BOOL WINAPI HookDeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inSize, LPVOID out, DWORD outSize,
+                                       LPDWORD got, LPOVERLAPPED ov)
+{
+    const DWORD* d = (const DWORD*)in;
+    W7Log("umd: DeviceIoControl(%p, %08lx, in %lu: %08lx %08lx %08lx %08lx %08lx %08lx, out %lu)", h, code, inSize,
+          inSize > 0 ? d[0] : 0, inSize > 4 ? d[1] : 0, inSize > 8 ? d[2] : 0, inSize > 12 ? d[3] : 0,
+          inSize > 16 ? d[4] : 0, inSize > 20 ? d[5] : 0, outSize);
+    return DeviceIoControl(h, code, in, inSize, out, outSize, got, ov);
+}
+
+static void WatchUmdChannels(HMODULE mod, const wchar_t* name, size_t len)
+{
+    char v[8] = "";
+    if (!GetEnvironmentVariableA("W7RT_SYSMEM", v, sizeof v) || v[0] != '1') return;
+    wchar_t umd[MAX_PATH] = L"";
+    if (!GetEnvironmentVariableW(L"W7RT_UMD", umd, MAX_PATH)) return;
+    const wchar_t* base = wcsrchr(umd, L'\\');
+    base = base ? base + 1 : umd;
+    if (wcslen(base) != len || _wcsnicmp(base, name, len)) return;
+    int n = PatchImport(mod, "KERNEL32.dll", "CreateFileA", (void*)HookCreateFileA) +
+            PatchImport(mod, "KERNEL32.dll", "CreateFileW", (void*)HookCreateFileW) +
+            PatchImport(mod, "KERNEL32.dll", "DeviceIoControl", (void*)HookDeviceIoControl);
+    W7Log("umd: %d of CreateFileA, CreateFileW, DeviceIoControl hooked in %.*ls", n, (int)len, name);
+}
+
 static VOID CALLBACK OnDllNotification(ULONG reason, const LdrDllLoadedData* d, PVOID)
 {
     if (reason != 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */ || !d->BaseDllName) return;
+    WatchUmdChannels((HMODULE)d->DllBase, d->BaseDllName->Buffer, d->BaseDllName->Length / sizeof(wchar_t));
     if (g_guardModules[0] && InGuardList(d->BaseDllName->Buffer, d->BaseDllName->Length / sizeof(wchar_t)))
         GuardHeapInstall((HMODULE)d->DllBase);
     size_t dirLen = wcslen(g_dllDir);
