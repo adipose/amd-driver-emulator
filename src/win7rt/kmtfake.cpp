@@ -532,6 +532,16 @@ static void HoldEscapeAddresses(D3DKMT_ESCAPE* a)
         char what[48];
         sprintf_s(what, "escape %08lx +%x -> +%llx", code, off, (unsigned long long)(v - (ULONGLONG)start));
         Hold(start, size, heap, what);
+        // What the field points at, as the kernel would read it: an RM request keeps its parameters behind such a
+        // pointer.
+        SIZE_T left = size - (SIZE_T)(v - (ULONGLONG)start);
+        for (SIZE_T o = 0; o < left && o < 0x80; o += 32) {
+            char line[160];
+            int u = sprintf_s(line, "sysmem:   at +%x +%02llx:", off, (unsigned long long)o);
+            for (SIZE_T k = o; k + 4 <= left && k < o + 32; k += 4)
+                u += sprintf_s(line + u, sizeof line - u, " %08lx", *(DWORD UNALIGNED*)((BYTE*)v + k));
+            W7Log("%s", line);
+        }
     }
 }
 
@@ -627,7 +637,7 @@ static NTSTATUS APIENTRY KmtEscape(D3DKMT_ESCAPE* a)
           n > 0 ? d[0] : 0, n > 4 ? d[1] : 0, n > 8 ? d[2] : 0, n > 12 ? d[3] : 0, n > 16 ? d[4] : 0, n > 20 ? d[5] : 0);
     // W7RT_ESC_DUMP=<code>[,<code>...]: log every dword of those escapes' requests (as sent) and replies (as
     // answered).
-    char dump[256] = "";
+    char dump[2048] = "";
     bool dumpIt = false;
     if (d && n >= 20 && GetEnvironmentVariableA("W7RT_ESC_DUMP", dump, sizeof dump))
         for (char* p = dump; *p && !dumpIt; p += *p == ',') {
