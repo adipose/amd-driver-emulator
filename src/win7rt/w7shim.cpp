@@ -49,6 +49,8 @@ static HINSTANCE g_self;
 static HMODULE g_rt;
 static std::once_flag g_once;
 static wchar_t g_guardModules[256]; // W7RT_GUARD_MODULES, see InGuardList
+static wchar_t g_dllDir[MAX_PATH];  // W7RT_DLL_DIR, see HookLoadLibraryExW
+static void RedirectLoaders(HMODULE mod);
 
 static void Beside(wchar_t* out, const wchar_t* name)
 {
@@ -342,7 +344,8 @@ using LdrNotifyFn = VOID(CALLBACK*)(ULONG reason, const LdrDllLoadedData* data, 
 using LdrRegisterFn = LONG(NTAPI*)(ULONG flags, LdrNotifyFn fn, PVOID ctx, PVOID* cookie);
 
 // W7RT_GUARD_MODULES: more modules to put on the guarded heap besides the runtime, as a ';' list of file name
-// prefixes, e.g. "exe;MpcVideoRenderer". "exe" is the main executable, guarded from before its CRT starts; the
+// prefixes, e.g. "exe;MpcVideoRenderer", or "*" for every module that loads after this one, as a page heap would
+// do for them. "exe" is the main executable, guarded from before its CRT starts; the
 // others are guarded as they load, before their own DllMain runs. Each module's blocks are then caught being used
 // after that module frees them, whoever does the using. (g_guardModules is declared at the top, for Init.)
 
@@ -353,6 +356,17 @@ static bool InGuardList(const wchar_t* name, size_t len)
     wchar_t* ctx = nullptr;
     for (wchar_t* t = wcstok_s(list, L";", &ctx); t; t = wcstok_s(nullptr, L";", &ctx)) {
         size_t n = wcslen(t);
+        if (n == 1 && t[0] == L'*') {
+            // Every module that loads from here on, except those the heap functions themselves go through: the
+            // guard calls kernel32's, which forward through their own imports, so guarding them would loop.
+            static const wchar_t* const core[] = {L"ntdll.", L"kernel32.", L"kernelbase.", L"msvcrt.", L"ucrtbase.",
+                                                  L"msvcp_win.", L"vcruntime"};
+            bool isCore = false;
+            for (const wchar_t* c : core)
+                if (wcslen(c) <= len && !_wcsnicmp(name, c, wcslen(c))) isCore = true;
+            if (!isCore) return true;
+            continue;
+        }
         if (n && n <= len && !_wcsnicmp(name, t, n)) return true;
     }
     return false;
@@ -363,6 +377,10 @@ static VOID CALLBACK OnDllNotification(ULONG reason, const LdrDllLoadedData* d, 
     if (reason != 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */ || !d->BaseDllName) return;
     if (g_guardModules[0] && InGuardList(d->BaseDllName->Buffer, d->BaseDllName->Length / sizeof(wchar_t)))
         GuardHeapInstall((HMODULE)d->DllBase);
+    size_t dirLen = wcslen(g_dllDir);
+    if (dirLen && d->FullDllName && d->FullDllName->Length / sizeof(wchar_t) > dirLen &&
+        !_wcsnicmp(d->FullDllName->Buffer, g_dllDir, dirLen))
+        RedirectLoaders((HMODULE)d->DllBase);
     if (!g_regOverrideCount) return;
     size_t n = wcslen(g_regModule);
     if (d->BaseDllName->Length / sizeof(wchar_t) < n || _wcsnicmp(d->BaseDllName->Buffer, g_regModule, n)) return;
@@ -377,8 +395,67 @@ static VOID CALLBACK OnDllNotification(ULONG reason, const LdrDllLoadedData* d, 
 // Runs in DllMain, before the exe's CRT has started: reads the environment, guards the exe if asked, and registers
 // the load notification, none of which loads a library. The other patching happens in the notification, before
 // each module's own DllMain runs.
+// W7RT_DLL_DIR=<dir>: COM's in-process servers from another Windows. combase loads a server by the full path the
+// registry gives (System32), so its LoadLibraryExW is redirected: a DLL whose file name is also in <dir> is loaded
+// from there, with its own imports looked for in <dir> first (one already loaded under that name is used as is). That puts Windows 7's quartz,
+// ASF reader and decoder DMOs in the player, which System32 here has in its own versions. Each redirect is logged.
+static decltype(&LoadLibraryExW) g_realLoadLibraryExW;
+static HMODULE WINAPI HookLoadLibraryExW(LPCWSTR path, HANDLE file, DWORD flags)
+{
+    const wchar_t* name = path ? wcsrchr(path, L'\\') : nullptr;
+    name = name ? name + 1 : path;
+    wchar_t alt[MAX_PATH];
+    if (name && !(flags & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE)) &&
+        swprintf_s(alt, L"%s\\%s", g_dllDir, name) > 0 && GetFileAttributesW(alt) != INVALID_FILE_ATTRIBUTES) {
+        // Its own imports from its folder first, then the usual places (LOAD_WITH_ALTERED_SEARCH_PATH and the
+        // SEARCH_* flags exclude each other, so whatever the caller asked for is replaced).
+        DWORD altFlags = (flags & ~(0x1F00u | LOAD_WITH_ALTERED_SEARCH_PATH)) | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+                         LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+        HMODULE m = g_realLoadLibraryExW(alt, file, altFlags);
+        wchar_t got[MAX_PATH] = L"?";
+        if (m) GetModuleFileNameW(m, got, MAX_PATH);
+        W7Log("w7shim: COM load of %ls redirected to %ls -> %p (%ls)", path, alt, (void*)m, got);
+        if (m) return m;
+    }
+    return g_realLoadLibraryExW(path, file, flags);
+}
+
+// The modules loaded from W7RT_DLL_DIR load more themselves (qasf loads WMVCore, which loads WMASF), so their
+// LoadLibrary calls are redirected the same way, through whichever import names they use.
+static HMODULE WINAPI HookLoadLibraryW(LPCWSTR path) { return HookLoadLibraryExW(path, nullptr, 0); }
+static HMODULE WINAPI HookLoadLibraryExA(LPCSTR path, HANDLE file, DWORD flags)
+{
+    wchar_t w[MAX_PATH];
+    if (!path || !MultiByteToWideChar(CP_ACP, 0, path, -1, w, MAX_PATH)) return LoadLibraryExA(path, file, flags);
+    return HookLoadLibraryExW(w, file, flags);
+}
+static HMODULE WINAPI HookLoadLibraryA(LPCSTR path) { return HookLoadLibraryExA(path, nullptr, 0); }
+static void RedirectLoaders(HMODULE mod)
+{
+    static const char* const dlls[] = {"KERNEL32.dll", "api-ms-win-core-libraryloader-l1-1-0.dll",
+                                       "api-ms-win-core-libraryloader-l1-1-1.dll", "api-ms-win-core-libraryloader-l1-2-0.dll"};
+    int n = 0;
+    for (const char* d : dlls) {
+        n += PatchImport(mod, d, "LoadLibraryW", (void*)HookLoadLibraryW);
+        n += PatchImport(mod, d, "LoadLibraryExW", (void*)HookLoadLibraryExW);
+        n += PatchImport(mod, d, "LoadLibraryA", (void*)HookLoadLibraryA);
+        n += PatchImport(mod, d, "LoadLibraryExA", (void*)HookLoadLibraryExA);
+    }
+    wchar_t name[MAX_PATH] = L"?";
+    GetModuleFileNameW(mod, name, MAX_PATH);
+    W7Log("w7shim: %ls: %d LoadLibrary imports redirected to %ls", name, n, g_dllDir);
+}
+
 static void InstallLoadHooks()
 {
+    if (GetEnvironmentVariableW(L"W7RT_DLL_DIR", g_dllDir, MAX_PATH)) {
+        g_realLoadLibraryExW = (decltype(g_realLoadLibraryExW))GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "LoadLibraryExW");
+        HMODULE combase = GetModuleHandleW(L"combase.dll");
+        if (!combase) combase = LoadLibraryW(L"combase.dll"); // a KnownDLL, normally loaded long before this
+        bool ok = combase && PatchImport(combase, "api-ms-win-core-libraryloader-l1-2-0.dll", "LoadLibraryExW",
+                                         (void*)HookLoadLibraryExW);
+        W7Log("w7shim: COM servers from %ls: combase LoadLibraryExW %s", g_dllDir, ok ? "hooked" : "NOT FOUND");
+    }
     if (GetEnvironmentVariableW(L"W7RT_GUARD_MODULES", g_guardModules, 256)) {
         // A fault in a guarded module can come long before the first Direct3DCreate9, where Init adds this.
         AddVectoredExceptionHandler(1, W7CrashVeh);

@@ -294,11 +294,19 @@ int GuardHeapInstall(HMODULE target)
         {"msvcrt.dll", "realloc", (void*)GRealloc, nullptr},
         {"msvcrt.dll", "calloc", (void*)GCalloc, nullptr},
         {"msvcrt.dll", "__dllonexit", (void*)GDllOnExit, nullptr},
+        // msvcrt's operator new and delete, scalar and array, are malloc and free inside msvcrt; a module that
+        // mixes them with malloc and free has to get both from the guard or neither.
+        {"msvcrt.dll", "??2@YAPEAX_K@Z", (void*)GMalloc, nullptr},
+        {"msvcrt.dll", "??_U@YAPEAX_K@Z", (void*)GMalloc, nullptr},
+        {"msvcrt.dll", "??3@YAXPEAX@Z", (void*)GFree, nullptr},
+        {"msvcrt.dll", "??_V@YAXPEAX@Z", (void*)GFree, nullptr},
     };
     auto* base = (BYTE*)target;
     auto* nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
     auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     int changed = 0;
+    // A resource-only DLL (a language or MUI file) has no imports, and could not allocate if it did.
+    if (!dir.VirtualAddress || !dir.Size) return 0;
     for (auto* d = (IMAGE_IMPORT_DESCRIPTOR*)(base + dir.VirtualAddress); d->Name; d++) {
         const char* dll = (const char*)(base + d->Name);
         auto* names = (IMAGE_THUNK_DATA*)(base + (d->OriginalFirstThunk ? d->OriginalFirstThunk : d->FirstThunk));

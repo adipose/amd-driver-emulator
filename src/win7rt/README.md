@@ -116,6 +116,20 @@ stale access to any of their freed blocks faults too, whoever makes it. That too
 system DLLs use, and `__dllonexit`: a msvcrt DLL's atexit table is our `malloc` block grown by msvcrt's internal
 `realloc`, so it is moved back to msvcrt's heap first. Freed blocks are decommitted, not just protected.
 
+`W7RT_GUARD_MODULES="exe;*"` guards every module that loads after the proxy, close to what a page heap does for the
+whole process. Left out are the modules the heap functions themselves go through (ntdll, kernel32, kernelbase,
+msvcrt, ucrtbase, msvcp_win, vcruntime), since guarding their imports loops back into the guard, and DLLs with no
+imports. This needed msvcrt's `operator new` and `operator delete` (scalar and array) hooked as well: a system DLL
+mixing them with `malloc` and `free` otherwise frees a guarded block on msvcrt's heap. Under the 2.8.6 player that
+is about 100 modules, the Windows ASF reader and WMV and WMA decoders among them.
+
+`W7RT_DLL_DIR=<dir>` runs another Windows' COM media stack in the application. combase loads an in-process server
+by the System32 path the registry gives, so its `LoadLibraryExW` is redirected: a DLL whose name is also in `<dir>`
+loads from there, its imports searched for in `<dir>` first, and the `LoadLibrary` calls of every module loaded
+from `<dir>` are redirected the same way (Windows 7's qasf loads WMVCore itself, which loads WMASF). With Windows
+7's quartz, qasf, WMVCore, WMASF, msdmo, mfplat, wmvdecod and WMADMOD there, a WMV played without LAV goes through
+Windows 7's DirectShow and ASF stack. All of those import only what Windows 10 has.
+
 mpc-hc 2.8.6 with all of those guarded, play 15 s, pause 3 s, close (the theme menus are destroyed on that close),
 driver script `C:\dev\mpc-hc-issue4257\w7rt-run\Run-W7Shim.ps1`:
 
