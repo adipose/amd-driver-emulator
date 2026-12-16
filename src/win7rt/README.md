@@ -268,8 +268,8 @@ nothing, but the driver's decode path, its surfaces and the renderer's use of th
 
 ## Losing the device
 
-Two ways to take the display from under an application, both staged by driver present number and neither touching
-the real display.
+Four ways to take the display or the device from under an application, all staged by driver present number and
+none touching the real display.
 
 **A display mode change, windowed** (`W7RT_MODECHANGE=<n>[,<n>...]`). The runtime notices one when GdiEntry13
 (DdQueryDisplaySettingsUniqueness) stops returning what it did when the device was made; the fake kernel adds the
@@ -291,6 +291,25 @@ Under the player, EVR-CP in D3D fullscreen on NVIDIA's driver gets about 25 `S_P
 then S_OK again. MPC Video Renderer in exclusive fullscreen gets S_OK throughout, though the kernel answers its
 flips occluded too; `DdFlipLH` skips the stored status when bit 0x10 of +0xb0 is set, and what sets it for
 MPCVR was not looked into.
+
+**Putting the mode back failing** (`W7RT_MODEFAIL=<k>`, with `W7RT_OCCLUDE`'s `:m`). `D3D9SetDisplayModeLH` goes
+through the driver's `pfnSetDisplayMode`, which calls back into `D3DKMTSetDisplayMode`, and the runtime checks the
+status that call left at +0x3b8 of the device. With this set, the first k `D3DKMTSetDisplayMode` calls after each
+return in another mode answer `STATUS_GRAPHICS_PRESENT_OCCLUDED`, as when another program still holds the display,
+and the application gets `S_PRESENT_MODE_CHANGED`. EVR-CP then makes a new exclusive device and destroys the old
+one; MPCVR gets the one `S_PRESENT_MODE_CHANGED` and carries on with S_OK.
+
+**The device removed** (`W7RT_REMOVE=<n>[,...]`). What a driver reset (TDR) does: every device that exists at
+driver present n is removed. From then on the kernel answers `STATUS_DEVICE_REMOVED` to `D3DKMTPresent`, `Render`,
+`Lock`, `CreateAllocation`, `CreateContext` and `D3DKMTSetDisplayMode` from those devices and their contexts, and
+`D3DKMTGetDeviceState` reports them `D3DKMT_DEVICEEXECUTION_RESET`. A device made afterwards works. The proxy logs
+what the application is told (`TestCooperativeLevel`, `CheckDeviceState`, the first answer of each after a failed
+present) and every `Reset` and `ResetEx`.
+
+Neither renderer recovers. The runtime turns the removal into `D3DERR_DEVICELOST` from `PresentEx`; on an Ex device
+`TestCooperativeLevel` then answers S_OK, and EVR-CP resets only when it answers `D3DERR_DEVICENOTRESET`
+(`DX9AllocatorPresenter.cpp`, Paint), so it stops presenting and the picture stays frozen until the file is
+reopened. MPCVR presents on, every present `D3DERR_DEVICELOST`. Both close cleanly, windowed and fullscreen.
 
 ### Fullscreen on a desktop of its own
 

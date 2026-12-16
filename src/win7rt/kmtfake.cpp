@@ -208,9 +208,56 @@ static NTSTATUS APIENTRY GetMultisampleMethodList(D3DKMT_GETMULTISAMPLEMETHODLIS
     return 0;
 }
 
+// A device removed, staged as a driver reset (TDR) does it: W7RT_REMOVE=<n>[,...] removes every device that exists at
+// driver present n (see WrapPresent). From then on the kernel answers STATUS_DEVICE_REMOVED to anything those devices
+// or their contexts submit, and GetDeviceState reports them reset. A device made afterwards works, as after a real
+// reset.
+static std::mutex g_removeLock;
+static std::map<D3DKMT_HANDLE, D3DKMT_HANDLE> g_contextDevice;
+static std::map<D3DKMT_HANDLE, bool> g_devices; // live device -> removed
+static volatile LONG g_removals, g_removedAnswers;
+static const NTSTATUS kDeviceRemoved = (NTSTATUS)0xC00002B6;
+static bool Removed(D3DKMT_HANDLE deviceOrContext)
+{
+    if (!g_removals) return false;
+    std::lock_guard<std::mutex> g(g_removeLock);
+    auto c = g_contextDevice.find(deviceOrContext);
+    auto d = g_devices.find(c != g_contextDevice.end() ? c->second : deviceOrContext);
+    return d != g_devices.end() && d->second;
+}
+static NTSTATUS RemovedAnswer(const char* what, D3DKMT_HANDLE h)
+{
+    LONG n = InterlockedIncrement(&g_removedAnswers);
+    if (n <= 20 || n % 100 == 0) W7Log("kmt: %s %x answered STATUS_DEVICE_REMOVED (%ld so far)", what, h, n);
+    return kDeviceRemoved;
+}
+static void RemoveAt(LONG present)
+{
+    char spec[256];
+    if (!GetEnvironmentVariableA("W7RT_REMOVE", spec, sizeof spec)) return;
+    for (char* p = spec; *p;) {
+        char* end;
+        long n = strtol(p, &end, 10);
+        if (end == p) break;
+        if (n == present) {
+            std::lock_guard<std::mutex> g(g_removeLock);
+            int count = 0;
+            for (auto& d : g_devices)
+                if (!d.second) d.second = true, count++;
+            W7Log("kmt: device removal #%ld at driver present #%ld: %d devices removed",
+                  InterlockedIncrement(&g_removals), present, count);
+        }
+        p = *end == ',' ? end + 1 : end;
+    }
+}
+
 static NTSTATUS APIENTRY CreateDevice(D3DKMT_CREATEDEVICE* a)
 {
     a->hDevice = NewHandle();
+    {
+        std::lock_guard<std::mutex> g(g_removeLock);
+        g_devices[a->hDevice] = false;
+    }
     a->pCommandBuffer = Pages(1 << 20);
     a->CommandBufferSize = 1 << 20;
     a->pAllocationList = (D3DDDI_ALLOCATIONLIST*)Pages(4096 * sizeof(D3DDDI_ALLOCATIONLIST));
@@ -225,14 +272,23 @@ static volatile LONG g_presents, g_draws, g_blts; // a real driver's entry point
 
 static NTSTATUS APIENTRY DestroyDevice(D3DKMT_DESTROYDEVICE* a)
 {
-    W7Log("kmt: DestroyDevice %x (a real driver's totals so far: %ld presents, %ld draws, %ld blts)", a->hDevice,
-          g_presents, g_draws, g_blts);
+    W7Log("kmt: DestroyDevice %x (a real driver's totals so far: %ld presents, %ld draws, %ld blts)%s", a->hDevice,
+          g_presents, g_draws, g_blts, Removed(a->hDevice) ? ", a removed device" : "");
+    std::lock_guard<std::mutex> g(g_removeLock);
+    g_devices.erase(a->hDevice);
+    for (auto c = g_contextDevice.begin(); c != g_contextDevice.end();)
+        c = c->second == a->hDevice ? g_contextDevice.erase(c) : std::next(c);
     return 0;
 }
 
 static NTSTATUS APIENTRY CreateContext(D3DKMT_CREATECONTEXT* a)
 {
+    if (Removed(a->hDevice)) return RemovedAnswer("CreateContext on device", a->hDevice);
     a->hContext = NewHandle();
+    {
+        std::lock_guard<std::mutex> g(g_removeLock);
+        g_contextDevice[a->hContext] = a->hDevice;
+    }
     a->pCommandBuffer = Pages(1 << 20);
     a->CommandBufferSize = 1 << 20;
     a->pAllocationList = (D3DDDI_ALLOCATIONLIST*)Pages(4096 * sizeof(D3DDDI_ALLOCATIONLIST));
@@ -260,7 +316,7 @@ static NTSTATUS APIENTRY Render(D3DKMT_RENDER* a)
     if (!a->pNewPatchLocationList)
         a->pNewPatchLocationList = (D3DDDI_PATCHLOCATIONLIST*)Pages(4096 * sizeof(D3DDDI_PATCHLOCATIONLIST));
     a->NewPatchLocationListSize = 4096;
-    return 0;
+    return Removed(a->hContext) ? RemovedAnswer("Render on context", a->hContext) : 0;
 }
 
 static void RecordShared(D3DKMT_CREATEALLOCATION* a); // see "shared resources" below
@@ -268,6 +324,7 @@ static void ReleaseOwnShare(D3DKMT_HANDLE resource);
 
 static NTSTATUS APIENTRY CreateAllocation(D3DKMT_CREATEALLOCATION* a)
 {
+    if (Removed(a->hDevice)) return RemovedAnswer("CreateAllocation on device", a->hDevice);
     if (a->Flags.CreateResource) a->hResource = NewHandle();
     std::lock_guard<std::mutex> g(g_lock);
     for (UINT i = 0; i < a->NumAllocations; i++) {
@@ -294,6 +351,7 @@ static NTSTATUS APIENTRY DestroyAllocation(D3DKMT_DESTROYALLOCATION* a)
 
 static NTSTATUS APIENTRY Lock(D3DKMT_LOCK* a)
 {
+    if (Removed(a->hDevice)) return RemovedAnswer("Lock on device", a->hDevice);
     std::lock_guard<std::mutex> g(g_lock);
     void*& m = g_allocMem[a->hAllocation];
     if (!m) m = Pages(32 << 20);
@@ -303,7 +361,14 @@ static NTSTATUS APIENTRY Lock(D3DKMT_LOCK* a)
 
 static NTSTATUS APIENTRY GetDeviceState(D3DKMT_GETDEVICESTATE* a)
 {
-    if (a->StateType == D3DKMT_DEVICESTATE_EXECUTION) a->ExecutionState = D3DKMT_DEVICEEXECUTION_ACTIVE;
+    if (a->StateType == D3DKMT_DEVICESTATE_EXECUTION) {
+        bool removed = Removed(a->hDevice);
+        a->ExecutionState = removed ? D3DKMT_DEVICEEXECUTION_RESET : D3DKMT_DEVICEEXECUTION_ACTIVE;
+        if (removed) {
+            static volatile LONG told;
+            if (InterlockedIncrement(&told) <= 5) W7Log("kmt: GetDeviceState %x answered RESET", a->hDevice);
+        }
+    }
     return 0;
 }
 
@@ -600,9 +665,11 @@ static void* StubFor(const char* name)
 static NTSTATUS APIENTRY KmtPresent(void*);        // W7RT_OCCLUDE, see Occluded
 static NTSTATUS APIENTRY KmtCheckOcclusion(void*);
 static void OccludeAt(LONG present);
+static NTSTATUS APIENTRY KmtSetDisplayMode(D3DKMT_SETDISPLAYMODE*); // W7RT_MODEFAIL
 
 struct Fake { const char* name; void* fn; };
 static const Fake g_fakes[] = {
+    {"D3DKMTSetDisplayMode", (void*)KmtSetDisplayMode},
     {"D3DKMTPresent", (void*)KmtPresent},
     {"D3DKMTCheckOcclusion", (void*)KmtCheckOcclusion},
     {"D3DKMTOpenAdapterFromHdc", (void*)OpenAdapterFromHdc},
@@ -720,6 +787,7 @@ static HRESULT APIENTRY WrapPresent(HANDLE h, const D3DDDIARG_PRESENT* p)
     if (ModeChangeAt(n))
         W7Log("kmt: display mode change #%ld staged at driver present #%ld", InterlockedIncrement(&g_modeChanges), n);
     OccludeAt(n);
+    RemoveAt(n);
     return g_realPresent(h, p);
 }
 // A failing driver call is logged, the first ten of each kind: the runtime only turns it into E_FAIL.
@@ -1084,6 +1152,7 @@ static ULONG WINAPI DisplayUniqueness()
 // STATUS_GRAPHICS_PRESENT_MODE_CHANGED, which the runtime's DdFlipLH makes S_PRESENT_MODE_CHANGED.
 static volatile ULONGLONG g_occludedUntil;
 static volatile LONG g_occlusions, g_modeChangeOnReturn;
+static volatile LONG g_modeFailsLeft; // W7RT_MODEFAIL, see KmtSetDisplayMode
 static bool Occluded() { return GetTickCount64() < g_occludedUntil; }
 static void OccludeAt(LONG present)
 {
@@ -1105,14 +1174,18 @@ static void OccludeAt(LONG present)
         p = *end == ',' ? end + 1 : end;
     }
 }
-static NTSTATUS APIENTRY KmtPresent(void*)
+static NTSTATUS APIENTRY KmtPresent(void* arg)
 {
     static volatile LONG calls, occluded;
     LONG n = InterlockedIncrement(&calls);
     if (n == 1) W7Log("kmt: D3DKMTPresent #1");
+    D3DKMT_HANDLE h = ((D3DKMT_PRESENT*)arg)->hDevice; // a union with hContext
+    if (Removed(h)) return RemovedAnswer("D3DKMTPresent on", h);
     if (!Occluded()) {
         if (!InterlockedExchange(&g_modeChangeOnReturn, 0)) return 0;
         W7Log("kmt: D3DKMTPresent #%ld answered STATUS_GRAPHICS_PRESENT_MODE_CHANGED (display back)", n);
+        char fails[16];
+        if (GetEnvironmentVariableA("W7RT_MODEFAIL", fails, sizeof fails)) g_modeFailsLeft = atol(fails);
         return (NTSTATUS)0xC01E0005;
     }
     if (InterlockedIncrement(&occluded) % 50 == 1)
@@ -1128,6 +1201,24 @@ static NTSTATUS APIENTRY KmtCheckOcclusion(void*)
     if (InterlockedIncrement(&occluded) % 50 == 1)
         W7Log("kmt: D3DKMTCheckOcclusion #%ld answered STATUS_GRAPHICS_PRESENT_OCCLUDED (%ld so far)", n, occluded);
     return (NTSTATUS)0xC01E0006;
+}
+
+// Restoring the mode failing: when the display comes back in another mode (W7RT_OCCLUDE's :m), the runtime's DdFlipLH
+// puts the device's own mode back through the driver's SetDisplayMode, which ends in D3DKMTSetDisplayMode. If that
+// fails the runtime keeps S_PRESENT_MODE_CHANGED for the application. W7RT_MODEFAIL=<k> fails the first k
+// D3DKMTSetDisplayMode calls after each return in another mode with STATUS_GRAPHICS_PRESENT_OCCLUDED, as when
+// another program still holds the display.
+static NTSTATUS APIENTRY KmtSetDisplayMode(D3DKMT_SETDISPLAYMODE* a)
+{
+    static volatile LONG calls;
+    LONG n = InterlockedIncrement(&calls);
+    if (Removed(a->hDevice)) return RemovedAnswer("D3DKMTSetDisplayMode on device", a->hDevice);
+    if (g_modeFailsLeft > 0 && InterlockedDecrement(&g_modeFailsLeft) >= 0) {
+        W7Log("kmt: D3DKMTSetDisplayMode #%ld on device %x answered STATUS_GRAPHICS_PRESENT_OCCLUDED", n, a->hDevice);
+        return (NTSTATUS)0xC01E0006;
+    }
+    W7Log("kmt: D3DKMTSetDisplayMode #%ld on device %x", n, a->hDevice);
+    return 0;
 }
 
 static bool ModeChangeAt(LONG present)

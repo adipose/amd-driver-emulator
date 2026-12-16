@@ -145,7 +145,7 @@ using ScPresentFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3DSwapChain9*, const RECT
 static DevPresentFn g_realDevPresent;
 static DevPresentExFn g_realDevPresentEx;
 static ScPresentFn g_realScPresent;
-static volatile LONG g_appPresents, g_appPresentFailures, g_appModeChanged, g_appOccluded;
+static volatile LONG g_appPresents, g_appPresentFailures, g_appModeChanged, g_appOccluded, g_appLost;
 
 // S_PRESENT_MODE_CHANGED is counted among the presents that were not S_OK, and separately as well: it is what a
 // staged display mode change (W7RT_MODECHANGE) is expected to produce until the application resets. So is
@@ -155,6 +155,7 @@ static HRESULT CountPresent(const char* how, HRESULT hr)
     LONG n = InterlockedIncrement(&g_appPresents);
     if (hr == S_PRESENT_MODE_CHANGED) InterlockedIncrement(&g_appModeChanged);
     if (hr == S_PRESENT_OCCLUDED) InterlockedIncrement(&g_appOccluded);
+    if (FAILED(hr)) g_appLost = 1;
     if (hr != S_OK && InterlockedIncrement(&g_appPresentFailures) <= 10)
         W7Log("w7shim: %s #%ld -> %08lx", how, n, (unsigned long)hr);
     else if (n == 1 || n % 100 == 0)
@@ -178,6 +179,50 @@ static HRESULT STDMETHODCALLTYPE WrapScPresent(IDirect3DSwapChain9* c, const REC
     return CountPresent("swap chain Present", g_realScPresent(c, s, t, w, r, f));
 }
 
+// How the application finds out about a lost or removed device and what it does about it: the device state it is
+// told (TestCooperativeLevel, CheckDeviceState; the first ten answers that are not S_OK) and every Reset and ResetEx.
+using DevTestCoopFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*);
+using DevCheckStateFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9Ex*, HWND);
+using DevResetFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
+using DevResetExFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9Ex*, D3DPRESENT_PARAMETERS*, D3DDISPLAYMODEEX*);
+static DevTestCoopFn g_realTestCoop;
+static DevCheckStateFn g_realCheckState;
+static DevResetFn g_realReset;
+static DevResetExFn g_realResetEx;
+// Also logged: the first answer after a present failed (g_appLost), so an S_OK there shows up.
+static HRESULT StateAnswer(const char* how, volatile LONG& calls, volatile LONG& afterLoss, HRESULT hr)
+{
+    static volatile LONG notOk;
+    LONG n = InterlockedIncrement(&calls);
+    if (hr != S_OK && InterlockedIncrement(&notOk) <= 10)
+        W7Log("w7shim: %s #%ld -> %08lx", how, n, (unsigned long)hr);
+    else if (g_appLost && !InterlockedExchange(&afterLoss, 1))
+        W7Log("w7shim: %s #%ld -> %08lx, the first call since a present failed", how, n, (unsigned long)hr);
+    return hr;
+}
+static HRESULT STDMETHODCALLTYPE WrapTestCoop(IDirect3DDevice9* d)
+{
+    static volatile LONG calls, afterLoss;
+    return StateAnswer("TestCooperativeLevel", calls, afterLoss, g_realTestCoop(d));
+}
+static HRESULT STDMETHODCALLTYPE WrapCheckState(IDirect3DDevice9Ex* d, HWND w)
+{
+    static volatile LONG calls, afterLoss;
+    return StateAnswer("CheckDeviceState", calls, afterLoss, g_realCheckState(d, w));
+}
+static HRESULT STDMETHODCALLTYPE WrapReset(IDirect3DDevice9* d, D3DPRESENT_PARAMETERS* p)
+{
+    HRESULT hr = g_realReset(d, p);
+    W7Log("w7shim: Reset -> %08lx", (unsigned long)hr);
+    return hr;
+}
+static HRESULT STDMETHODCALLTYPE WrapResetEx(IDirect3DDevice9Ex* d, D3DPRESENT_PARAMETERS* p, D3DDISPLAYMODEEX* m)
+{
+    HRESULT hr = g_realResetEx(d, p, m);
+    W7Log("w7shim: ResetEx -> %08lx", (unsigned long)hr);
+    return hr;
+}
+
 static void WrapDevice(IDirect3DDevice9* dev, bool ex)
 {
     static std::mutex m;
@@ -186,6 +231,11 @@ static void WrapDevice(IDirect3DDevice9* dev, bool ex)
     // IDirect3DDevice9: Present is slot 17. IDirect3DDevice9Ex: PresentEx is slot 121. IDirect3DSwapChain9: slot 3.
     PatchSlot(&vt[17], (void*)WrapDevPresent, (void**)&g_realDevPresent);
     if (ex) PatchSlot(&vt[121], (void*)WrapDevPresentEx, (void**)&g_realDevPresentEx);
+    // TestCooperativeLevel 3, Reset 16; Ex: CheckDeviceState 128, ResetEx 133.
+    PatchSlot(&vt[3], (void*)WrapTestCoop, (void**)&g_realTestCoop);
+    PatchSlot(&vt[16], (void*)WrapReset, (void**)&g_realReset);
+    if (ex) PatchSlot(&vt[128], (void*)WrapCheckState, (void**)&g_realCheckState);
+    if (ex) PatchSlot(&vt[133], (void*)WrapResetEx, (void**)&g_realResetEx);
     IDirect3DSwapChain9* sc = nullptr;
     if (SUCCEEDED(dev->GetSwapChain(0, &sc)) && sc) {
         PatchSlot(&(*(void***)sc)[3], (void*)WrapScPresent, (void**)&g_realScPresent);
