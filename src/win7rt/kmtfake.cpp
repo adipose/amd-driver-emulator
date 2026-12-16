@@ -299,6 +299,10 @@ static NTSTATUS APIENTRY CreateContext(D3DKMT_CREATECONTEXT* a)
     return 0;
 }
 
+static bool SysmemOn();                    // see "user memory the kernel holds" below
+static std::mutex g_heldLock;
+static void CheckHeld(const char* when);
+
 static NTSTATUS APIENTRY Render(D3DKMT_RENDER* a)
 {
     // Counted, so a run shows the driver really submitting work: the first three and every 200th are logged with
@@ -308,6 +312,10 @@ static NTSTATUS APIENTRY Render(D3DKMT_RENDER* a)
     if (n <= 3 || n % 200 == 0)
         W7Log("kmt: Render #%ld, %u command bytes, %u allocations, present %d", n, a->CommandLength,
               a->AllocationCount, (int)a->Flags.PresentRedirected);
+    if (SysmemOn()) {
+        std::lock_guard<std::mutex> g(g_heldLock);
+        CheckHeld("Render");
+    }
     // Keep handing back the same buffers: nothing is ever executed.
     if (!a->pNewCommandBuffer) a->pNewCommandBuffer = Pages(1 << 20);
     a->NewCommandBufferSize = 1 << 20;
@@ -322,6 +330,211 @@ static NTSTATUS APIENTRY Render(D3DKMT_RENDER* a)
 static void RecordShared(D3DKMT_CREATEALLOCATION* a); // see "shared resources" below
 static void ReleaseOwnShare(D3DKMT_HANDLE resource);
 
+// ---- user memory the kernel holds (W7RT_SYSMEM=1) ---------------------------------------------------------------
+//
+// On real hardware the only user-mode memory a GPU writes by DMA, or a kernel driver writes through its own mapping,
+// is memory the process handed to the kernel: an allocation's pSystemMem, or an address inside an escape's private
+// data. If that memory is a heap block, and the block is freed while the kernel still holds it, a late write from
+// the kernel or the GPU lands in whatever the heap gives that block to next, and no user-mode check sees it. Nothing
+// writes here on the fake kernel, so this records instead: which heap blocks are handed over, by which module, how
+// big they are, and whether one is freed before the kernel lets it go (checked at every Render, DestroyAllocation
+// and Escape).
+
+namespace {
+struct Held {
+    void* p;
+    SIZE_T size;
+    HANDLE heap;
+    char what[48], who[96];
+    bool freed;
+};
+}
+static std::map<void*, Held> g_held;       // heap block -> what handed it over
+static std::map<D3DKMT_HANDLE, void*> g_heldAlloc; // allocation -> its pSystemMem heap block
+static int g_sysmem = -1;
+
+static bool SysmemOn()
+{
+    if (g_sysmem < 0) {
+        char v[8] = "";
+        g_sysmem = GetEnvironmentVariableA("W7RT_SYSMEM", v, sizeof v) && v[0] == '1';
+    }
+    return g_sysmem == 1;
+}
+
+// The process heap whose block starts at p, or null. HeapValidate on a pointer that is not a block start answers
+// FALSE; with no lock-free way to ask, the heap is locked for the question.
+static HANDLE HeapOfBlock(void* p, SIZE_T* size)
+{
+    HANDLE heaps[64];
+    DWORD n = GetProcessHeaps(64, heaps);
+    for (DWORD i = 0; i < n && i < 64; i++) {
+        __try {
+            if (HeapValidate(heaps[i], 0, p)) {
+                *size = HeapSize(heaps[i], 0, p);
+                return heaps[i];
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    return nullptr;
+}
+
+// Is p inside some process heap's busy block? Used for addresses found inside escape data, which may point into a
+// block rather than at its start: walks every heap, so only called for qwords that look like user addresses.
+static HANDLE HeapContaining(void* p, void** start, SIZE_T* size)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery(p, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE) return nullptr;
+    HANDLE heaps[64];
+    DWORD n = GetProcessHeaps(64, heaps);
+    for (DWORD i = 0; i < n && i < 64; i++) {
+        if (!HeapLock(heaps[i])) continue;
+        PROCESS_HEAP_ENTRY e = {};
+        HANDLE found = nullptr;
+        while (HeapWalk(heaps[i], &e)) {
+            if (!(e.wFlags & PROCESS_HEAP_ENTRY_BUSY)) continue;
+            BYTE* b = (BYTE*)e.lpData;
+            if ((BYTE*)p >= b && (BYTE*)p < b + e.cbData) {
+                *start = b;
+                *size = e.cbData;
+                found = heaps[i];
+                break;
+            }
+        }
+        HeapUnlock(heaps[i]);
+        if (found) return found;
+    }
+    return nullptr;
+}
+
+static void Caller(char* out, size_t n)
+{
+    void* frames[12];
+    USHORT c = CaptureStackBackTrace(2, 12, frames, nullptr);
+    out[0] = 0;
+    size_t used = 0;
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       (LPCWSTR)&Caller, &self);
+    for (USHORT i = 0, shown = 0; i < c && shown < 3 && used + 32 < n; i++) {
+        HMODULE m = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                (LPCWSTR)frames[i], &m) || m == self)
+            continue;
+        char name[MAX_PATH];
+        GetModuleFileNameA(m, name, sizeof name);
+        const char* base = strrchr(name, '\\');
+        used += sprintf_s(out + used, n - used, "%s%s+%llx", shown ? " < " : "", base ? base + 1 : name,
+                          (unsigned long long)((BYTE*)frames[i] - (BYTE*)m));
+        shown++;
+    }
+}
+
+static void Hold(void* p, SIZE_T size, HANDLE heap, const char* what)
+{
+    Held h = {p, size, heap, "", "", false};
+    strcpy_s(h.what, what);
+    Caller(h.who, sizeof h.who);
+    std::lock_guard<std::mutex> g(g_heldLock);
+    auto it = g_held.find(p);
+    if (it != g_held.end() && !it->second.freed) return;
+    g_held[p] = h;
+    W7Log("sysmem: kernel holds heap block %p (%llu bytes, heap %p%s) from %s, by %s", p, (unsigned long long)size,
+          heap, heap == GetProcessHeap() ? " = process heap" : "", what, h.who);
+    if (size <= 0x200)
+        for (SIZE_T o = 0; o < size; o += 32) {
+            char line[160];
+            int u = sprintf_s(line, "sysmem:   +%03llx:", (unsigned long long)o);
+            for (SIZE_T k = o; k < o + 32 && k < size; k += 4)
+                u += sprintf_s(line + u, sizeof line - u, " %08lx",
+                               k + 4 <= size ? *(DWORD UNALIGNED*)((BYTE*)p + k) : (DWORD)((BYTE*)p)[k]);
+            W7Log("%s", line);
+        }
+}
+
+// Called with g_heldLock held.
+static void CheckHeld(const char* when)
+{
+    for (auto& kv : g_held) {
+        Held& h = kv.second;
+        if (h.freed) continue;
+        SIZE_T size = 0;
+        bool live = false;
+        __try {
+            live = HeapValidate(h.heap, 0, h.p) && (size = HeapSize(h.heap, 0, h.p)) >= h.size;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            live = false;
+        }
+        if (!live) {
+            h.freed = true;
+            W7Log("sysmem: FREED WHILE HELD: heap block %p (%llu bytes) from %s by %s, noticed at %s", h.p,
+                  (unsigned long long)h.size, h.what, h.who, when);
+        }
+    }
+}
+
+static void HoldAllocations(D3DKMT_CREATEALLOCATION* a)
+{
+    for (UINT i = 0; i < a->NumAllocations; i++) {
+        void* p = (void*)a->pAllocationInfo[i].pSystemMem;
+        if (!p) continue;
+        SIZE_T size = 0;
+        HANDLE heap = HeapOfBlock(p, &size);
+        if (!heap) {
+            MEMORY_BASIC_INFORMATION mbi = {};
+            VirtualQuery(p, &mbi, sizeof mbi);
+            char who[96];
+            Caller(who, sizeof who);
+            W7Log("sysmem: allocation %x pSystemMem %p is not a heap block (region %p type %lx), by %s",
+                  a->pAllocationInfo[i].hAllocation, p, mbi.AllocationBase, mbi.Type, who);
+            continue;
+        }
+        char what[48];
+        sprintf_s(what, "allocation %x", a->pAllocationInfo[i].hAllocation);
+        Hold(p, size, heap, what);
+        std::lock_guard<std::mutex> g(g_heldLock);
+        g_heldAlloc[a->pAllocationInfo[i].hAllocation] = p;
+    }
+}
+
+static void ReleaseAllocations(D3DKMT_DESTROYALLOCATION* a)
+{
+    std::lock_guard<std::mutex> g(g_heldLock);
+    CheckHeld("DestroyAllocation");
+    for (UINT i = 0; i < a->AllocationCount; i++) {
+        auto it = g_heldAlloc.find(a->phAllocationList[i]);
+        if (it == g_heldAlloc.end()) continue;
+        auto h = g_held.find(it->second);
+        if (h != g_held.end()) {
+            W7Log("sysmem: allocation %x destroyed, kernel lets go of %p%s", it->first, it->second,
+                  h->second.freed ? " (already freed)" : "");
+            g_held.erase(h);
+        }
+        g_heldAlloc.erase(it);
+    }
+}
+
+// Every qword in an escape's data that points into a busy heap block. The kernel driver may keep such an address
+// past the escape; it is recorded as held for the rest of the run, which over-reports, on purpose.
+static void HoldEscapeAddresses(D3DKMT_ESCAPE* a)
+{
+    BYTE* d = (BYTE*)a->pPrivateDriverData;
+    UINT n = a->PrivateDriverDataSize;
+    DWORD code = d && n >= 20 ? ((DWORD*)d)[4] : 0;
+    for (UINT off = 0; d && off + 8 <= n; off += 4) {
+        ULONGLONG v = *(ULONGLONG UNALIGNED*)(d + off);
+        if (v < 0x10000 || v >= 0x7FFFFFF0000ull) continue;
+        void* start;
+        SIZE_T size;
+        HANDLE heap = HeapContaining((void*)v, &start, &size);
+        if (!heap) continue;
+        char what[48];
+        sprintf_s(what, "escape %08lx +%x -> +%llx", code, off, (unsigned long long)(v - (ULONGLONG)start));
+        Hold(start, size, heap, what);
+    }
+}
+
 static NTSTATUS APIENTRY CreateAllocation(D3DKMT_CREATEALLOCATION* a)
 {
     if (Removed(a->hDevice)) return RemovedAnswer("CreateAllocation on device", a->hDevice);
@@ -335,11 +548,13 @@ static NTSTATUS APIENTRY CreateAllocation(D3DKMT_CREATEALLOCATION* a)
     W7Log("kmt: CreateAllocation %u allocs, resource %x%s", a->NumAllocations, a->hResource,
           a->Flags.CreateShared ? ", shared" : "");
     if (a->Flags.CreateShared && a->Flags.CreateResource) RecordShared(a);
+    if (SysmemOn()) HoldAllocations(a);
     return 0;
 }
 
 static NTSTATUS APIENTRY DestroyAllocation(D3DKMT_DESTROYALLOCATION* a)
 {
+    if (SysmemOn()) ReleaseAllocations(a);
     std::lock_guard<std::mutex> g(g_lock);
     if (a->hResource) ReleaseOwnShare(a->hResource);
     for (UINT i = 0; i < a->AllocationCount; i++) {
@@ -424,6 +639,11 @@ static NTSTATUS APIENTRY KmtEscape(D3DKMT_ESCAPE* a)
     if (dumpIt)
         for (UINT i = 0; i + 16 <= n; i += 16)
             W7Log("kmt:   request +%03x: %08lx %08lx %08lx %08lx", i, d[i / 4], d[i / 4 + 1], d[i / 4 + 2], d[i / 4 + 3]);
+    if (SysmemOn()) {
+        HoldEscapeAddresses(a);
+        std::lock_guard<std::mutex> g(g_heldLock);
+        CheckHeld("Escape");
+    }
     if (d && n >= 20) {
         char var[32];
         sprintf_s(var, "W7RT_ESC_%08lX", d[4]);

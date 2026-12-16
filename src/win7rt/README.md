@@ -88,6 +88,18 @@ that way, frees a block and writes into it, and must report `write after free fa
 offset 0xfe0. Run it with `W7RT_GUARD=0`: page heap already does the guard's job, and the shim's exception handler
 still logs the stack of any fault. `Run-W7Shim.ps1 -PageHeap` uses it.
 
+### User memory the kernel holds (W7RT_SYSMEM=1)
+
+Page heap catches a CPU write in user mode. It cannot catch a kernel driver writing through its own mapping, or a
+GPU writing by DMA, into a heap block the process freed and reused. Only memory the process hands the kernel can be
+written that way: an allocation's `pSystemMem`, or an address inside an escape's private data. With
+`W7RT_SYSMEM=1` the fake kernel logs every such address that is a busy heap block (`sysmem: kernel holds ...`, with
+the block's size, its heap, the calling modules, and the block's bytes when it is small), and checks at every
+Render, DestroyAllocation and Escape whether one has been freed (`sysmem: FREED WHILE HELD`). Escape data is
+scanned qword by qword, so it over-reports: NVIDIA 301.42's `0200000d` escape is 0x234 bytes of which most is
+uninitialised stack, and the heap pointers in it are leftovers. Which fields a kernel driver really reads is a
+question for the kernel driver.
+
 ### On a Windows 7 guest
 
 `w7run` drives one play, pause, close session natively, for a Windows 7 guest whose PowerShell 2 cannot run the
