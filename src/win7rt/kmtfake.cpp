@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <utility>
 
@@ -548,6 +549,64 @@ static void HoldEscapeAddresses(D3DKMT_ESCAPE* a)
     }
 }
 
+// ---- fence-sim: a theorized stale write, not a measured one (W7RT_FENCESIM=<ms>) ---------------------------------
+//
+// Hypothesis under test (kimi-reviewer, 2026-12-17, see README step 11): a GPU-backed allocation's kernel-visible
+// tracking record could, on real hardware, still be the target of a GPU completion-fence write after the kernel's
+// own bookkeeping has already freed that record -- if the kernel defers unmapping the allocation's physical pages
+// until the GPU signals it is done with the last submitted command, and the heap reuses the freed block before
+// that fence write lands, the write hits the new occupant instead. This fake kernel has no GPU and no physical-page
+// layer, so it cannot reproduce the real mechanism (a DMA write through a kernel MDL); what it tests instead is the
+// behavioural shape the theory predicts: for a GPU-backed allocation still locked when DestroyAllocation frees its
+// tracking record, free the record immediately (as real kernel bookkeeping would), then from a background thread
+// write dword 3 at the record's +0x34 offset some delay later, and log whatever occupies that address by then. The
+// tracking record is a 104-byte process-heap block (the damaged menu-item vector's size class), made per
+// CreateAllocation for GPU-backed allocations and otherwise unused. W7RT_FENCESIM=<ms> enables this and sets the
+// delay; without it nothing here runs.
+static std::map<D3DKMT_HANDLE, void*> g_fenceRecord; // allocation -> its tracking record, guarded by g_lock
+static int g_fenceSimMs = -2;                        // -2 unread, -1 disabled, else the delay in ms
+
+static int FenceSimMs()
+{
+    if (g_fenceSimMs == -2) {
+        char v[16] = "";
+        g_fenceSimMs = GetEnvironmentVariableA("W7RT_FENCESIM", v, sizeof v) ? atoi(v) : -1;
+    }
+    return g_fenceSimMs;
+}
+
+namespace {
+struct FenceCtx {
+    void* p;
+    D3DKMT_HANDLE h;
+};
+}
+static DWORD WINAPI FenceThread(LPVOID param)
+{
+    std::unique_ptr<FenceCtx> ctx((FenceCtx*)param);
+    Sleep((DWORD)FenceSimMs());
+    void* p = ctx->p;
+    DWORD before = *(DWORD UNALIGNED*)((BYTE*)p + 0x34);
+    void* start = nullptr;
+    SIZE_T size = 0;
+    HANDLE heap = HeapContaining(p, &start, &size);
+    if (heap && start == p)
+        W7Log("fencesim: alloc %x delayed completion write %d ms after free -- %p is now a LIVE heap block's "
+              "START (%llu bytes): the slot was reused before the write landed. Writing dword 3 at +0x34 (was "
+              "%08lx)",
+              ctx->h, FenceSimMs(), p, (unsigned long long)size, before);
+    else if (heap)
+        W7Log("fencesim: alloc %x delayed completion write %d ms after free -- %p is inside a live block "
+              "starting at %p (%llu bytes), not a fresh allocation's start. Writing anyway (was %08lx)",
+              ctx->h, FenceSimMs(), p, start, (unsigned long long)size, before);
+    else
+        W7Log("fencesim: alloc %x delayed completion write %d ms after free -- %p is still free, write lands "
+              "harmlessly (was %08lx)",
+              ctx->h, FenceSimMs(), p, before);
+    *(DWORD UNALIGNED*)((BYTE*)p + 0x34) = 3;
+    return 0;
+}
+
 static NTSTATUS APIENTRY CreateAllocation(D3DKMT_CREATEALLOCATION* a)
 {
     if (Removed(a->hDevice)) return RemovedAnswer("CreateAllocation on device", a->hDevice);
@@ -557,6 +616,13 @@ static NTSTATUS APIENTRY CreateAllocation(D3DKMT_CREATEALLOCATION* a)
         D3DDDI_ALLOCATIONINFO& ai = a->pAllocationInfo[i];
         ai.hAllocation = NewHandle();
         g_allocMem[ai.hAllocation] = ai.pSystemMem ? (void*)ai.pSystemMem : nullptr;
+        if (FenceSimMs() >= 0 && !ai.pSystemMem) { // GPU-backed only: the theory is about an MDL over GPU memory
+            void* rec = HeapAlloc(GetProcessHeap(), 0, 104);
+            if (rec) {
+                memset(rec, 0, 104);
+                g_fenceRecord[ai.hAllocation] = rec;
+            }
+        }
     }
     W7Log("kmt: CreateAllocation %u allocs, resource %x%s", a->NumAllocations, a->hResource,
           a->Flags.CreateShared ? ", shared" : "");
@@ -571,12 +637,28 @@ static NTSTATUS APIENTRY DestroyAllocation(D3DKMT_DESTROYALLOCATION* a)
     std::lock_guard<std::mutex> g(g_lock);
     if (a->hResource) ReleaseOwnShare(a->hResource);
     for (UINT i = 0; i < a->AllocationCount; i++) {
-        auto it = g_allocMem.find(a->phAllocationList[i]);
+        D3DKMT_HANDLE h = a->phAllocationList[i];
+        auto it = g_allocMem.find(h);
         if (it != g_allocMem.end()) g_allocMem.erase(it); // the pages stay mapped: a late write lands harmlessly
-        auto l = g_lockDepth.find(a->phAllocationList[i]);
-        if (l != g_lockDepth.end()) {
+        auto l = g_lockDepth.find(h);
+        bool stillLocked = l != g_lockDepth.end();
+        if (stillLocked) {
             W7Log("kmt: DestroyAllocation alloc %x DESTROYED WHILE LOCKED (depth %d)", l->first, l->second);
             g_lockDepth.erase(l);
+        }
+        auto f = g_fenceRecord.find(h);
+        if (f == g_fenceRecord.end()) continue;
+        void* rec = f->second;
+        g_fenceRecord.erase(f);
+        HeapFree(GetProcessHeap(), 0, rec); // the kernel's own bookkeeping lets go of the record right away
+        if (stillLocked && FenceSimMs() >= 0) {
+            auto* ctx = new FenceCtx{rec, h};
+            W7Log("kmt: alloc %x fence-sim: tracking record %p freed now, delayed GPU completion write "
+                  "scheduled %d ms later",
+                  h, rec, FenceSimMs());
+            HANDLE th = CreateThread(nullptr, 0, FenceThread, ctx, 0, nullptr);
+            if (th) CloseHandle(th);
+            else delete ctx;
         }
     }
     return 0;
